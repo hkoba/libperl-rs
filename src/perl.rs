@@ -219,10 +219,17 @@ struct ArgBlock {
 }
 
 impl ArgBlock {
+    /// The placeholder a `Perl` holds until `parse` fills it in.
+    ///
+    /// Must not allocate: `#[xs_sub]` and `#[perl_hook]` build a
+    /// borrowed `Perl` (inside `ManuallyDrop`, so never dropped) on
+    /// every call, and anything allocated here would leak each time.
+    /// `parse` always replaces it via [`ArgBlock::new`] before the
+    /// pointer array is handed to perl.
     fn empty() -> Self {
         ArgBlock {
             bytes: Box::new([]),
-            ptrs: vec![ptr::null_mut()],
+            ptrs: Vec::new(),
         }
     }
 
@@ -246,7 +253,7 @@ impl ArgBlock {
 
     /// Number of strings (`argc`).
     fn len(&self) -> usize {
-        self.ptrs.len() - 1
+        self.ptrs.len().saturating_sub(1)
     }
 
     /// The NULL-terminated pointer array, for `perl_parse`.
@@ -289,4 +296,26 @@ macro_rules! perl_call {
         let _: *mut $crate::PerlInterpreter = $my_perl;
         unsafe { $crate::$f($($arg),*) }
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ArgBlock;
+
+    /// A borrowed `Perl` is built per XS / hook call and never
+    /// dropped, so its placeholder blocks must own no heap memory.
+    #[test]
+    fn empty_arg_block_owns_no_heap() {
+        let b = ArgBlock::empty();
+        assert_eq!(b.ptrs.capacity(), 0);
+        assert_eq!(b.bytes.len(), 0);
+        assert_eq!(b.len(), 0);
+    }
+
+    #[test]
+    fn arg_block_is_null_terminated() {
+        let b = ArgBlock::new(["a", "bc"].into_iter());
+        assert_eq!(b.len(), 2);
+        assert!(b.ptrs[2].is_null());
+    }
 }
