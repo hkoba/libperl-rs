@@ -23,7 +23,7 @@ use std::ptr::NonNull;
 
 use libperl_sys::{CV, OP, PADLIST, SV, svtype};
 
-use crate::{Cop, Gv, Op, PadNames, Perl};
+use crate::{Cop, Gv, Op, PadNames, PadValues, Perl, SvKind};
 
 /// Non-null pointer to a Perl `CV`. Same ABI as `*mut CV`.
 #[derive(Clone, Copy)]
@@ -119,6 +119,73 @@ impl Cv {
                     .into_owned(),
             )
         }
+    }
+
+    /// [`Cv::file`] without the allocation: the `CvFILE` bytes,
+    /// borrowed from the CV.
+    #[inline]
+    pub fn file_cstr(&self) -> Option<&std::ffi::CStr> {
+        let p = unsafe { libperl_sys::CvFILE(self.as_ptr() as *const _) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::ffi::CStr::from_ptr(p) })
+        }
+    }
+
+    /// True for an anonymous sub (`CvANON`): `sub {...}` and its
+    /// closures. Such a CV has no stash entry of its own, so a
+    /// [`StashWalker`](crate::StashWalker) never yields it — reach it
+    /// through the pad of its outer CV ([`Cv::inner_cvs`]) or with
+    /// [`CvWalker`](crate::CvWalker).
+    #[inline]
+    pub fn is_anon(&self) -> bool {
+        unsafe { libperl_sys::CvANON(self.as_ptr() as *const _) != 0 }
+    }
+
+    /// The lexically enclosing CV (`CvOUTSIDE`): the sub, eval or
+    /// main program this CV was compiled inside. `None` for the main
+    /// CV, and for CVs whose outer link was already dropped.
+    #[inline]
+    pub fn outside(&self) -> Option<Cv> {
+        Cv::from_raw(unsafe { libperl_sys::CvOUTSIDE(self.as_ptr() as *const _) })
+    }
+
+    /// Current recursion depth (`CvDEPTH`): 0 when the sub is not
+    /// running, 1 for a plain call, more under recursion. Always 0
+    /// for XSUBs.
+    #[inline]
+    pub fn depth(&self) -> usize {
+        if self.is_xsub() {
+            return 0;
+        }
+        let d = unsafe { libperl_sys::CvDEPTH(self.as_ptr() as *const _) };
+        d.max(0) as usize
+    }
+
+    /// The values of the CV's pad at recursion `depth` (1-based, as in
+    /// `PadlistARRAY(padlist)[depth]`). Depth 1 always exists for a
+    /// compiled sub and is where compile-time constants, `my sub`s
+    /// and the prototypes of nested anonymous subs live; deeper pads
+    /// exist only once the sub has recursed that far. Empty for
+    /// XSUBs and out-of-range depths.
+    pub fn pad(&self, depth: usize) -> PadValues {
+        PadValues::from_padlist(self.padlist(), depth)
+    }
+
+    /// The CVs held directly in this CV's pad: the prototypes of the
+    /// anonymous subs written inside it, and its `my sub`s. One level
+    /// only — recurse (or use [`CvWalker`](crate::CvWalker)) to reach
+    /// subs nested deeper.
+    pub fn inner_cvs(&self) -> Vec<Cv> {
+        self.pad(1)
+            .flatten()
+            .filter_map(|sv| match sv.kind() {
+                SvKind::Code(cv) => Some(cv),
+                _ => None,
+            })
+            .filter(|cv| cv.as_ptr() != self.as_ptr())
+            .collect()
     }
 
     /// [`Cv::root`] as an [`Op`] handle (`None` for XSUBs).

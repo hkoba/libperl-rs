@@ -77,13 +77,29 @@ impl Op {
 
     /// The op's type as the `opcode` enum, or `None` for
     /// out-of-range values (custom ops).
+    ///
+    /// This is the form to `match` on in a tree walk — an integer
+    /// compare, where [`name`](Op::name) costs a `strlen` plus a
+    /// string compare per op:
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// fn count_statements(op: Op) -> usize {
+    ///     let own = match op.opcode() {
+    ///         Some(opcode::OP_NEXTSTATE | opcode::OP_DBSTATE) => 1,
+    ///         _ => 0,
+    ///     };
+    ///     own + op.kids().map(count_statements).sum::<usize>()
+    /// }
+    /// ```
     #[inline]
     pub fn opcode(&self) -> Option<opcode> {
         opcode::try_from(self.op_type_raw()).ok()
     }
 
     /// The op's name (`"nextstate"`, `"add"`, ...) from the
-    /// `PL_op_name` table, or `None` for out-of-range op types.
+    /// `PL_op_name` table, or `None` for out-of-range op types. For
+    /// display; to branch on the op type use [`opcode`](Op::opcode).
     pub fn name(&self) -> Option<&'static str> {
         // Range-validate through the opcode enum first; indexing the
         // static table with an arbitrary op_type would walk off the end

@@ -15,7 +15,9 @@
 
 use std::ptr::NonNull;
 
-use libperl_sys::{PADLIST, PADNAME, PADNAMELIST};
+use libperl_sys::{PADLIST, PADNAME, PADNAMELIST, SV};
+
+use crate::Sv;
 
 /// Non-null pointer to a Perl `PADNAME` — one lexical's name slot.
 /// Non-owning, like the other newtypes.
@@ -123,6 +125,74 @@ impl Iterator for PadNames {
         let p = unsafe { *self.arr.offset(self.ix) };
         self.ix += 1;
         Some(PadName::from_raw(p))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let r = (self.max + 1 - self.ix).max(0) as usize;
+        (r, Some(r))
+    }
+}
+
+/// Iterator over the *values* of one pad of a CV, yielded by
+/// [`Cv::pad`](crate::Cv::pad). Items line up with
+/// [`PadNames`] by offset (slot 0 is `@_`); `None` items are slots
+/// perl has not filled.
+///
+/// The values are whatever the sub's ops keep there: lexicals, op
+/// targets, and — what an introspection client usually comes for —
+/// the CVs of nested anonymous subs and, on threaded perls, the
+/// constants and GVs that non-threaded perls keep in the op tree.
+pub struct PadValues {
+    arr: *mut *mut SV,
+    ix: isize,
+    max: isize,
+}
+
+impl PadValues {
+    /// Build from a CV's PADLIST pointer and a 1-based depth.
+    /// Null-safe: a null padlist or a depth the padlist does not have
+    /// yields an empty iterator.
+    pub(crate) fn from_padlist(pl: *const PADLIST, depth: usize) -> PadValues {
+        let empty = PadValues {
+            arr: std::ptr::null_mut(),
+            ix: 0,
+            max: -1,
+        };
+        if pl.is_null() || depth == 0 {
+            return empty;
+        }
+        // `PadlistMAX` is the index of the last pad; index 0 is the
+        // name list, pads start at 1.
+        let last = unsafe { libperl_sys::PadlistMAX(pl) } as isize;
+        if depth as isize > last {
+            return empty;
+        }
+        let pads = unsafe { libperl_sys::PadlistARRAY(pl) };
+        if pads.is_null() {
+            return empty;
+        }
+        let pad = unsafe { *pads.add(depth) };
+        if pad.is_null() {
+            return empty;
+        }
+        PadValues {
+            arr: unsafe { libperl_sys::PadARRAY(pad) },
+            ix: 0,
+            max: unsafe { libperl_sys::PadMAX(pad) } as isize,
+        }
+    }
+}
+
+impl Iterator for PadValues {
+    type Item = Option<Sv>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.ix > self.max || self.arr.is_null() {
+            return None;
+        }
+        let p = unsafe { *self.arr.offset(self.ix) };
+        self.ix += 1;
+        Some(Sv::from_raw(p))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

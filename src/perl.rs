@@ -125,6 +125,94 @@ impl Perl {
         unsafe { libperl_sys::perl_run(self.as_ptr()) }
     }
 
+    /// The CV of the main program (`PL_main_cv`). Its own
+    /// `CvROOT` is empty — the main program's op tree hangs off
+    /// [`main_root`](Perl::main_root) — but its pad is where the
+    /// file-level lexicals and the anonymous subs written at file
+    /// level live.
+    pub fn main_cv(&self) -> Option<crate::Cv> {
+        crate::Cv::from_raw(libperl_sys::PL_main_cv!(self.as_ptr()))
+    }
+
+    /// Root of the main program's op tree (`PL_main_root`). `None`
+    /// before `parse`, and after `run` has finished and freed it.
+    pub fn main_root(&self) -> Option<crate::Op> {
+        crate::Op::from_raw(libperl_sys::PL_main_root!(self.as_ptr()))
+    }
+
+    /// First op of the main program in execution order
+    /// (`PL_main_start`).
+    pub fn main_start(&self) -> Option<crate::Op> {
+        crate::Op::from_raw(libperl_sys::PL_main_start!(self.as_ptr()))
+    }
+
+    /// The op being executed (`PL_op`). Meaningful inside a pp hook
+    /// or an XSUB; `None` when nothing is running.
+    #[inline]
+    pub fn current_op(&self) -> Option<crate::Op> {
+        crate::Op::from_raw(libperl_sys::PL_op!(self.as_ptr()))
+    }
+
+    /// The statement being executed (`PL_curcop`): the COP of the
+    /// last `nextstate` perl ran. During compilation this is
+    /// `&PL_compiling` instead.
+    #[inline]
+    pub fn current_cop(&self) -> Option<crate::Cop> {
+        crate::Cop::from_raw(libperl_sys::PL_curcop!(self.as_ptr()))
+    }
+
+    /// Ask perl to keep `BEGIN` / `UNITCHECK` / `CHECK` blocks after
+    /// they have run (`PL_savebegin`), so
+    /// [`special_blocks`](Perl::special_blocks) can still find them.
+    /// Without this perl frees each such block as soon as it returns.
+    /// Call before `parse`; this is what `B::save_BEGINs` does.
+    pub fn save_begin_blocks(&self, on: bool) {
+        unsafe { *libperl_sys::PL_savebegin_ptr!(self.as_ptr()) = on as _ };
+    }
+
+    /// The phase blocks perl currently holds for `phase`, in the
+    /// order perl stores them (`END` blocks are stored in the order
+    /// they will run, i.e. last defined first).
+    ///
+    /// What is there depends on when you ask: `INIT` blocks are gone
+    /// once they have run, `END` blocks stay until `perl_destruct`,
+    /// and `BEGIN` / `UNITCHECK` / `CHECK` blocks are only kept when
+    /// [`save_begin_blocks`](Perl::save_begin_blocks) was turned on
+    /// first.
+    pub fn special_blocks(&self, phase: Phase) -> Vec<crate::Cv> {
+        let p = self.as_ptr();
+        let pick = |live: *mut libperl_sys::AV, saved: *mut libperl_sys::AV| {
+            if saved.is_null() { live } else { saved }
+        };
+        let av = match phase {
+            Phase::Begin => pick(
+                libperl_sys::PL_beginav!(p),
+                libperl_sys::PL_beginav_save!(p),
+            ),
+            Phase::UnitCheck => pick(
+                libperl_sys::PL_unitcheckav!(p),
+                libperl_sys::PL_unitcheckav_save!(p),
+            ),
+            Phase::Check => pick(
+                libperl_sys::PL_checkav!(p),
+                libperl_sys::PL_checkav_save!(p),
+            ),
+            Phase::Init => libperl_sys::PL_initav!(p),
+            Phase::End => libperl_sys::PL_endav!(p),
+        };
+        if av.is_null() {
+            return Vec::new();
+        }
+        let av = unsafe { crate::Av::from_raw_unchecked(av) };
+        av.iter(self)
+            .flatten()
+            .filter_map(|sv| match sv.kind() {
+                crate::SvKind::Code(cv) => Some(cv),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `gv_stashpv` — look up the stash (symbol table hash) of
     /// package `pack`, e.g. `"main"` or `"Foo::Bar"`. `None` when the
     /// package does not exist (with `flags = 0`; pass `GV_ADD`-style
@@ -151,6 +239,33 @@ impl Perl {
         };
         crate::Sv::from_raw(sv)
     }
+}
+
+/// The compile/run phases whose blocks perl keeps in a list —
+/// argument of [`Perl::special_blocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// `BEGIN { ... }` (and every `use`).
+    Begin,
+    /// `UNITCHECK { ... }`.
+    UnitCheck,
+    /// `CHECK { ... }`.
+    Check,
+    /// `INIT { ... }`.
+    Init,
+    /// `END { ... }`.
+    End,
+}
+
+impl Phase {
+    /// Every phase, in the order perl runs them.
+    pub const ALL: [Phase; 5] = [
+        Phase::Begin,
+        Phase::UnitCheck,
+        Phase::Check,
+        Phase::Init,
+        Phase::End,
+    ];
 }
 
 impl Default for Perl {
