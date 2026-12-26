@@ -33,7 +33,6 @@ bindgen = "0.72.1"
 regex = "1"
 syn = { version = "2", features = ["full", "parsing"] }
 quote = "1"
-phf_codegen = "0.11"
 
 libperl-config = { path = "../libperl-config", version = "^0.3.2" }
 libperl-macrogen = "0.1.15"
