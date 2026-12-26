@@ -627,9 +627,9 @@ dependencies = [
 
 [[package]]
 name = "libperl-macrogen"
-version = "0.1.12"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78ef608813e54e7e24871d790497de4c7e4783d355274740e79ff1c44f173b8e"
+checksum = "a65c23ddb907b795efacbf29b28ca09d6a7b604258924bcc43f3ea8a66fe23ee"
 dependencies = [
  "clap",
  "flate2",

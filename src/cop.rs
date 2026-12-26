@@ -101,13 +101,11 @@ impl Cop {
     /// Name of the package the statement was compiled in
     /// (`CopSTASHPV`), borrowed. `None` when the COP has no stash.
     ///
-    /// Goes through [`stash`](Cop::stash) + `HvNAME` rather than the
-    /// `CopSTASHPV` macro, which is not generated on every supported
-    /// perl (missing on threaded 5.30).
+    /// Needs libperl-macrogen 0.1.14 or later: earlier versions did not
+    /// generate `CopSTASHPV` on threaded 5.26 / 5.28 / 5.30.
     #[inline]
     pub fn stash_name_cstr(&self, perl: &Perl) -> Option<&CStr> {
-        let hv = self.stash(perl)?;
-        let p = unsafe { libperl_sys::HvNAME(hv.as_ptr()) };
+        let p = unsafe { libperl_sys::thx::CopSTASHPV(perl.as_ptr(), self.0.as_ptr()) };
         if p.is_null() {
             None
         } else {
