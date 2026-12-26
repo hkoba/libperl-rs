@@ -14,10 +14,10 @@ crate-type = ["rlib"]
 
 [dependencies]
 libperl-sys = { path = "../libperl-sys" }
-typed-arena = "1.2.0"
 if_chain = "1.0"
 
 [dev-dependencies]
+typed-arena = "1.2.0"
 libc = "0.2"
 tempfile = "3"
 

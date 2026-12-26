@@ -627,9 +627,9 @@ dependencies = [
 
 [[package]]
 name = "libperl-macrogen"
-version = "0.1.12"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78ef608813e54e7e24871d790497de4c7e4783d355274740e79ff1c44f173b8e"
+checksum = "ae13af7d0f6d12305155e826f30f0660c62544cad09c4ec5ff52dc0803361887"
 dependencies = [
  "clap",
  "flate2",
@@ -683,7 +683,6 @@ dependencies = [
  "libperl-config",
  "libperl-macrogen",
  "phf",
- "phf_codegen",
  "quote",
  "regex",
  "syn",
@@ -785,16 +784,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
 dependencies = [
  "phf_macros",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_codegen"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aef8048c789fa5e851558d709946d6d79a8ff88c0440c587967f8e94bfb1216a"
-dependencies = [
- "phf_generator",
  "phf_shared",
 ]
 
