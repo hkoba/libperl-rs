@@ -1,10 +1,11 @@
 //! Hooks into the interpreter's op machinery: replace the function
 //! that runs an op type ([`PpHook`]), wrap the function that checks
-//! an op type as it is compiled ([`CheckHook`]), and get told when an
-//! op is freed ([`OpFreeHook`]). These are the entry points coverage
-//! tools, profilers and tracers are built on (GH-31).
+//! an op type as it is compiled ([`CheckHook`]), get told when an op
+//! is freed ([`OpFreeHook`]), and wrap the loop that runs ops
+//! ([`RunopsHook`]). These are the entry points coverage tools,
+//! profilers and tracers are built on (GH-31, GH-33).
 //!
-//! All three follow the same shape:
+//! All of them follow the same shape:
 //!
 //! 1. a `static` slot that remembers what was there before,
 //! 2. a hook function written with [`#[perl_hook]`](crate::perl_hook),
@@ -36,6 +37,7 @@
 //! aborts the process.
 
 use std::cell::UnsafeCell;
+use std::os::raw::c_int;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 #[cfg(perl_useithreads)]
@@ -343,6 +345,157 @@ impl OpFreeHook {
 }
 
 impl Default for OpFreeHook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A runops function (`PL_runops`): runs ops, starting from `PL_op`,
+/// until one returns null. What [`#[perl_hook]`](crate::perl_hook)
+/// makes of `fn(perl: &Perl) -> c_int`.
+#[cfg(perl_useithreads)]
+pub type RunopsFn = unsafe extern "C" fn(*mut PerlInterpreter) -> c_int;
+/// A runops function (`PL_runops`): runs ops, starting from `PL_op`,
+/// until one returns null. What [`#[perl_hook]`](crate::perl_hook)
+/// makes of `fn(perl: &Perl) -> c_int`.
+#[cfg(not(perl_useithreads))]
+pub type RunopsFn = unsafe extern "C" fn() -> c_int;
+
+/// Wraps the interpreter's op loop (`PL_runops`). Meant to live in a
+/// `static`.
+///
+/// Perl does not run a program in one loop. It enters a fresh loop
+/// for the main program, and again each time C code calls back into
+/// perl: a `sort` comparator, a tied or overloaded operation, a
+/// `DESTROY`, `call_sv` from XS. The hook is called once per such
+/// loop, with `PL_op` at the first op to run, and returns when that
+/// loop is done. So a hook can bracket every stretch of perl code
+/// with its own setup and teardown:
+///
+/// ```no_run
+/// use libperl_rs::*;
+/// use std::os::raw::c_int;
+/// use std::sync::atomic::{AtomicUsize, Ordering};
+///
+/// static LOOPS: AtomicUsize = AtomicUsize::new(0);
+/// static RUNOPS: RunopsHook = RunopsHook::new();
+///
+/// #[perl_hook]
+/// fn count_loops(perl: &Perl) -> c_int {
+///     LOOPS.fetch_add(1, Ordering::Relaxed);
+///     unsafe { RUNOPS.call_original(perl) }
+/// }
+///
+/// let mut perl = Perl::new();
+/// unsafe { RUNOPS.install(&perl, count_loops) };
+/// perl.parse(&["", "-e", "print sort { f($a, $b) } 3, 1, 2; sub f { $_[0] <=> $_[1] }"], &[]);
+/// perl.run();
+/// ```
+///
+/// This slot only *wraps* the loop that was there: the hook does not
+/// see individual ops. To act on particular ops use [`PpHook`], which
+/// costs nothing for the ops it does not replace.
+///
+/// - The hook is per interpreter.
+/// - It takes effect for loops entered after
+///   [`install`](RunopsHook::install). A loop that is already running
+///   (the one the installing code was called from) carries on as it
+///   was.
+/// - A loop can be left by `die` or `exit` without returning, as a
+///   `longjmp` straight past the hook's frame. Code placed after
+///   `call_original` is skipped then, and locals with destructors are
+///   not dropped: keep state that must be balanced in a `static`, and
+///   reset it where the unwinding is caught.
+pub struct RunopsHook {
+    orig: AtomicPtr<()>,
+}
+
+impl RunopsHook {
+    pub const fn new() -> Self {
+        RunopsHook {
+            orig: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// Make `hook` the interpreter's runops function, remembering the
+    /// one it replaces. Returns `false`, changing nothing, if this
+    /// slot is already installed.
+    ///
+    /// # Safety
+    /// `hook` must run the ops, normally by returning
+    /// [`call_original`](RunopsHook::call_original): perl expects
+    /// `PL_op` to have been run to completion when the function
+    /// returns.
+    pub unsafe fn install(&self, perl: &Perl, hook: RunopsFn) -> bool {
+        unsafe {
+            let slot = libperl_sys::PL_runops_ptr!(perl.as_ptr()) as *mut Option<RunopsFn>;
+            let orig = (*slot).expect("PL_runops is never null");
+            if self
+                .orig
+                .compare_exchange(
+                    std::ptr::null_mut(),
+                    orig as *mut (),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            *slot = Some(hook);
+        }
+        true
+    }
+
+    /// Put back the runops function that
+    /// [`install`](RunopsHook::install) replaced. Loops already
+    /// running through the hook finish through it, so the slot keeps
+    /// the original and cannot be installed a second time.
+    ///
+    /// # Safety
+    /// Nothing else may have replaced `PL_runops` since `install`:
+    /// whatever was put there afterwards is overwritten.
+    pub unsafe fn uninstall(&self, perl: &Perl) {
+        let orig = self.orig.load(Ordering::SeqCst);
+        if orig.is_null() {
+            return;
+        }
+        unsafe {
+            let slot = libperl_sys::PL_runops_ptr!(perl.as_ptr()) as *mut Option<RunopsFn>;
+            *slot = Some(std::mem::transmute::<*mut (), RunopsFn>(orig));
+        }
+    }
+
+    /// Whether [`install`](RunopsHook::install) has run on this slot.
+    #[inline]
+    pub fn is_installed(&self) -> bool {
+        !self.orig.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Run the loop this hook replaced, and return its result.
+    ///
+    /// # Safety
+    /// Only from inside the hook installed through this slot.
+    #[inline]
+    pub unsafe fn call_original(&self, perl: &Perl) -> c_int {
+        let orig = self.orig.load(Ordering::Relaxed);
+        debug_assert!(!orig.is_null(), "RunopsHook::call_original before install");
+        unsafe {
+            let orig = std::mem::transmute::<*mut (), RunopsFn>(orig);
+            #[cfg(perl_useithreads)]
+            {
+                orig(perl.as_ptr())
+            }
+            #[cfg(not(perl_useithreads))]
+            {
+                let _ = perl;
+                orig()
+            }
+        }
+    }
+}
+
+impl Default for RunopsHook {
     fn default() -> Self {
         Self::new()
     }
