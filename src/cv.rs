@@ -69,6 +69,51 @@ impl Cv {
         self.0.as_ptr()
     }
 
+    /// Take a reference to the CV (`SvREFCNT_inc`), so that it — and
+    /// with it its op tree and pad — outlives whatever perl does to
+    /// the places that hold it now: a sub being redefined
+    /// (`*foo = sub {...}`), a package being deleted, a phase block
+    /// being freed after it ran. Returns the same handle, for
+    /// chaining.
+    ///
+    /// A `Cv` does not track the reference: give it back with
+    /// [`refcnt_dec`](Cv::refcnt_dec), or keep it until the
+    /// interpreter is destroyed.
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// # let perl = Perl::new();
+    /// // Keep the INIT blocks, which perl frees one by one as they run.
+    /// let kept: Vec<Cv> = perl
+    ///     .special_blocks(Phase::Init)
+    ///     .iter()
+    ///     .map(Cv::refcnt_inc)
+    ///     .collect();
+    /// ```
+    #[inline]
+    pub fn refcnt_inc(&self) -> Cv {
+        unsafe { crate::sv_refcnt_inc(self.as_ptr() as *mut SV) };
+        *self
+    }
+
+    /// Give back a reference taken with [`refcnt_inc`](Cv::refcnt_inc)
+    /// (`SvREFCNT_dec`). Frees the CV when it was the last one.
+    ///
+    /// # Safety
+    /// The caller must own a reference to the CV, and must not use
+    /// this handle or any copy of it afterwards unless something else
+    /// is known to keep the CV alive.
+    #[inline]
+    pub unsafe fn refcnt_dec(self, perl: &Perl) {
+        unsafe { libperl_sys::thx::Perl_SvREFCNT_dec(perl.as_ptr(), self.as_ptr() as *mut SV) };
+    }
+
+    /// The CV's reference count (`SvREFCNT`).
+    #[inline]
+    pub fn refcnt(&self) -> usize {
+        unsafe { (*(self.as_ptr() as *const SV)).sv_refcnt as usize }
+    }
+
     /// True when this CV is an XSUB (C-implemented). XSUBs have no
     /// OP tree; `root` / `start` / `padlist` return null for them.
     #[inline]
@@ -189,6 +234,13 @@ impl Cv {
     }
 
     /// [`Cv::root`] as an [`Op`] handle (`None` for XSUBs).
+    ///
+    /// Several CVs can share one root: every closure made from the
+    /// same `sub {...}` is a CV of its own (with its own pad) on top
+    /// of the prototype's op tree. A tool that keys what it collects
+    /// by op therefore has to treat CVs with equal roots as one piece
+    /// of code — a CV address identifies a closure, a root identifies
+    /// the source.
     #[inline]
     pub fn root_op(&self) -> Option<Op> {
         Op::from_raw(self.root())
@@ -233,24 +285,10 @@ impl Cv {
     /// [`line`](Cop::line) / [`file`](Cop::file) locate the sub body
     /// in its source. `None` for XSUBs and bodiless subs.
     ///
-    /// Walks tree order (preorder), not the `op_next` chain, so loop
-    /// back-edges cannot cycle the search.
+    /// Walks tree order ([`Op::walk`]), not the `op_next` chain, so
+    /// loop back-edges cannot cycle the search.
     pub fn first_cop(&self, perl: &Perl) -> Option<Cop> {
-        let mut stack: Vec<Op> = self.root_op().into_iter().collect();
-        while let Some(op) = stack.pop() {
-            if let Some(cop) = op.as_cop(perl) {
-                return Some(cop);
-            }
-            // Push the sibling below the first kid so the kid is
-            // taken first (preorder).
-            if let Some(sib) = op.sibling() {
-                stack.push(sib);
-            }
-            if let Some(kid) = op.first() {
-                stack.push(kid);
-            }
-        }
-        None
+        self.root_op()?.walk().find_map(|op| op.as_cop(perl))
     }
 
     /// Iterate the sub's lexical-name slots (pad names), in pad-offset

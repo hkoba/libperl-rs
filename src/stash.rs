@@ -107,6 +107,23 @@ impl<'p> StashWalker<'p> {
     }
 }
 
+/// One CV found by [`CvWalker::walk_tree`], with where it was found.
+#[derive(Clone, Copy)]
+pub struct CvNode {
+    pub cv: Cv,
+    pub origin: CvOrigin,
+    /// The CV whose pad this one was found in. `None` for the CVs
+    /// the walk starts from (`origin` other than
+    /// [`CvOrigin::Inner`]).
+    ///
+    /// This is where the CV is *held*. For the prototype of a nested
+    /// sub that is also its lexical parent ([`Cv::outside`]).
+    pub parent: Option<Cv>,
+    /// Nesting level: 0 for the CVs the walk starts from, 1 for the
+    /// CVs in their pads, and so on.
+    pub depth: usize,
+}
+
 /// How a [`CvWalker`] came across a CV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CvOrigin {
@@ -131,7 +148,31 @@ pub enum CvOrigin {
 /// at; [`StashWalker`] alone stops at named subs.
 ///
 /// Each CV is reported once (the seen-set is keyed by CV address and
-/// persists across calls). What cannot be found this way is code
+/// persists across calls). Closures made from one `sub {...}` are
+/// separate CVs sharing one op tree, so "once per CV" is not "once
+/// per piece of code": a caller that keys its data by op should
+/// also skip roots it has already seen ([`Cv::root_op`]).
+///
+/// # Order
+///
+/// [`walk`](CvWalker::walk) and [`walk_tree`](CvWalker::walk_tree)
+/// report the main program first, then the phase blocks (phases in
+/// [`Phase::ALL`] order, blocks in perl's own order), then the named
+/// subs. Each of these is followed at once by the CVs nested in it,
+/// depth first, in pad order — which is the order they appear in the
+/// source.
+///
+/// Everything in that order is the same from one run of a program to
+/// the next **except the order of the named subs among themselves**:
+/// they come out in stash order, and perl randomises its hashes per
+/// process. A tool that needs stable positions (a coverage database,
+/// say) should collect the [`CvNode`]s and sort the named subs — with
+/// their nested CVs, which [`CvNode::depth`] delimits — by something
+/// of its own, such as file, line and name.
+///
+/// # What is not found
+///
+/// What cannot be found this way is code
 /// perl no longer holds or does not hold yet: `BEGIN` blocks that
 /// already ran without [`Perl::save_begin_blocks`], the file-level
 /// code of a `require`d file once it has returned, and string evals
@@ -149,6 +190,21 @@ pub enum CvOrigin {
 ///     println!("{origin:?} {:?} has body: {}", cv.file(), root.is_some());
 /// });
 /// ```
+///
+/// With [`walk_tree`](CvWalker::walk_tree) the callback also learns
+/// where a nested CV sits:
+///
+/// ```no_run
+/// # use libperl_rs::*;
+/// # let perl = Perl::new();
+/// let mut walker = CvWalker::new(&perl);
+/// walker.walk_tree(&mut |node| {
+///     // An anonymous sub written directly in a named sub or in
+///     // the main program, as opposed to one nested deeper.
+///     let direct = node.depth == 1 && node.cv.is_anon();
+///     println!("{:width$}{:?} {direct}", "", node.origin, width = node.depth * 2);
+/// });
+/// ```
 pub struct CvWalker<'p> {
     perl: &'p Perl,
     seen: HashSet<*mut libperl_sys::CV>,
@@ -162,10 +218,19 @@ impl<'p> CvWalker<'p> {
         }
     }
 
-    /// Report every CV not reported before.
+    /// Report every CV not reported before. See the type's docs for
+    /// the order.
     pub fn walk(&mut self, emit: &mut dyn FnMut(Cv, CvOrigin)) {
-        // Collect the roots first, so that a named sub or a phase
-        // block that also sits in some pad keeps its own origin.
+        self.walk_tree(&mut |node| emit(node.cv, node.origin));
+    }
+
+    /// Like [`walk`](CvWalker::walk), but each CV comes with the CV
+    /// it was found in and its nesting level ([`CvNode`]).
+    ///
+    /// A CV that is both a starting point and in some pad — a named
+    /// sub installed with `*foo = sub {...}`, for one — is reported
+    /// as the starting point, at depth 0 and without a parent.
+    pub fn walk_tree(&mut self, emit: &mut dyn FnMut(&CvNode)) {
         let mut roots: Vec<(Cv, CvOrigin)> = Vec::new();
         if let Some(cv) = self.perl.main_cv() {
             roots.push((cv, CvOrigin::Main));
@@ -177,12 +242,12 @@ impl<'p> CvWalker<'p> {
         }
         StashWalker::new(self.perl).walk_cvs("main", &mut |cv| roots.push((cv, CvOrigin::Named)));
 
-        let mut pending: Vec<Cv> = Vec::new();
+        // Keep the descent into one root from claiming another root
+        // that happens to sit in its pad.
+        let reserved: HashSet<*mut libperl_sys::CV> =
+            roots.iter().map(|(cv, _)| cv.as_ptr()).collect();
         for (cv, origin) in roots {
-            self.report(cv, origin, &mut pending, emit);
-        }
-        while let Some(cv) = pending.pop() {
-            self.report(cv, CvOrigin::Inner, &mut pending, emit);
+            self.descend(cv, origin, &reserved, emit);
         }
     }
 
@@ -190,29 +255,54 @@ impl<'p> CvWalker<'p> {
     /// reported. For CVs the walk cannot find by itself — e.g. one a
     /// hook saw running.
     pub fn visit(&mut self, cv: Cv, origin: CvOrigin, emit: &mut dyn FnMut(Cv, CvOrigin)) {
-        let mut pending: Vec<Cv> = Vec::new();
-        self.report(cv, origin, &mut pending, emit);
-        while let Some(cv) = pending.pop() {
-            self.report(cv, CvOrigin::Inner, &mut pending, emit);
-        }
+        self.visit_tree(cv, origin, &mut |node| emit(node.cv, node.origin));
     }
 
-    fn report(
+    /// [`visit`](CvWalker::visit) with the parent and nesting level of
+    /// each CV, as in [`walk_tree`](CvWalker::walk_tree). `cv` itself
+    /// is reported at depth 0.
+    pub fn visit_tree(&mut self, cv: Cv, origin: CvOrigin, emit: &mut dyn FnMut(&CvNode)) {
+        self.descend(cv, origin, &HashSet::new(), emit);
+    }
+
+    /// Depth-first, parents before children, children in pad order.
+    fn descend(
         &mut self,
         cv: Cv,
         origin: CvOrigin,
-        pending: &mut Vec<Cv>,
-        emit: &mut dyn FnMut(Cv, CvOrigin),
+        reserved: &HashSet<*mut libperl_sys::CV>,
+        emit: &mut dyn FnMut(&CvNode),
     ) {
-        if cv.is_xsub() || !self.seen.insert(cv.as_ptr()) {
-            return;
+        let mut pending = vec![CvNode {
+            cv,
+            origin,
+            parent: None,
+            depth: 0,
+        }];
+        while let Some(node) = pending.pop() {
+            let cv = node.cv;
+            if cv.is_xsub() || !self.seen.insert(cv.as_ptr()) {
+                continue;
+            }
+            // The main CV keeps its op tree in PL_main_root; every
+            // other CV without a root is a stub (`sub foo;`) with
+            // nothing to look at and an empty pad.
+            if node.origin == CvOrigin::Main || !cv.root().is_null() {
+                emit(&node);
+            }
+            // Reversed, so that the first pad entry is popped first.
+            pending.extend(
+                cv.inner_cvs()
+                    .into_iter()
+                    .rev()
+                    .filter(|inner| !reserved.contains(&inner.as_ptr()))
+                    .map(|inner| CvNode {
+                        cv: inner,
+                        origin: CvOrigin::Inner,
+                        parent: Some(cv),
+                        depth: node.depth + 1,
+                    }),
+            );
         }
-        // The main CV keeps its op tree in PL_main_root; every other
-        // CV without a root is a stub (`sub foo;`) with nothing to
-        // look at and an empty pad.
-        if origin == CvOrigin::Main || !cv.root().is_null() {
-            emit(cv, origin);
-        }
-        pending.extend(cv.inner_cvs());
     }
 }
