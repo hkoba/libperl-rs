@@ -14,6 +14,7 @@ raw FFI layer) and [`libperl-macros`](https://crates.io/crates/libperl-macros)
 | [`libperl-macros`](./libperl-macros) | Proc-macros (`#[thx]`, `#[xs_sub]`, `xs_boot!`) for writing XS subs in Rust. |
 | [`libperl-config`](./libperl-config) | Build-script helper that reads `Config.pm`. |
 | `xs-demo-mytest` / `xs-demo-mytest2` | End-to-end demo XS modules used by the test suite. |
+| [`xs-demo-cpan`](./xs-demo-cpan) | Template of a CPAN distribution with a Rust XS part: `Makefile.PL` drives cargo, so it installs with cpanm / cpm. Not a workspace member. |
 
 The auto-generated raw bindings (the C macros and `static inline`
 functions that `bindgen` skips) come from a separate companion crate,
