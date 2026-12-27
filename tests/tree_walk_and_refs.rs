@@ -25,7 +25,12 @@ INIT { $Foo::init = 1 }
 END { $Foo::ended = 1 }
 package main;
 *Foo::alias = sub { 7 };
-print Foo::named(), Foo::subst('a21'), Foo::plain('b3'), Foo::interp('c4'), Foo::logic(1), Foo::alias(), qq{\\n};
+my $count = 0;
+*Foo::closure = sub {
+  $count++;
+  my $in = sub { $count + 1 };
+  $in->() };
+print Foo::named(), Foo::subst('a21'), Foo::plain('b3'), Foo::interp('c4'), Foo::logic(1), Foo::alias(), Foo::closure(), qq{\\n};
 ";
 
 fn is_statement(op: &Op) -> bool {
@@ -257,6 +262,46 @@ fn tree_walk_and_refs() {
             .iter()
             .any(|cv| cv.as_ptr() == alias.as_ptr()),
         "...although the main pad holds it too"
+    );
+
+    // `*Foo::closure = sub { ... $count ... }` (GH-40): a closure, so
+    // the stash holds a clone and the main pad the prototype — two
+    // CVs on one op tree. The code is reported once, under its name,
+    // and the sub nested in it comes below the name.
+    let closure = sub(&perl, "closure");
+    let tree = closure.root();
+    assert!(
+        perl.main_cv()
+            .unwrap()
+            .inner_cvs()
+            .iter()
+            .any(|cv| cv.as_ptr() != closure.as_ptr() && cv.root() == tree),
+        "the main pad holds the prototype: another CV, same op tree"
+    );
+    let on_tree: Vec<usize> = (0..nodes.len())
+        .filter(|&i| nodes[i].cv.root() == tree)
+        .collect();
+    assert_eq!(on_tree.len(), 1, "prototype left out");
+    let at = on_tree[0];
+    assert_eq!(nodes[at].cv.as_ptr(), closure.as_ptr());
+    assert_eq!((nodes[at].origin, nodes[at].depth), (CvOrigin::Named, 0));
+    let nested: Vec<(usize, Option<u32>, Option<*mut libperl_sys::CV>)> = nodes[at + 1..]
+        .iter()
+        .take_while(|n| n.depth > 0)
+        .map(|n| (n.depth, line(&perl, &n.cv), n.parent.map(|p| p.as_ptr())))
+        .collect();
+    assert_eq!(nested, vec![(1, Some(19), Some(closure.as_ptr()))], "$in");
+
+    // Without the other starting points to give way to, visit_tree
+    // from the main program does report the prototype.
+    let mut from_main: Vec<CvNode> = Vec::new();
+    CvWalker::new(&perl).visit_tree(perl.main_cv().unwrap(), CvOrigin::Main, &mut |n| {
+        from_main.push(*n)
+    });
+    assert!(
+        from_main
+            .iter()
+            .any(|n| n.depth == 1 && n.cv.root() == tree && n.cv.as_ptr() != closure.as_ptr())
     );
 
     // walk() is walk_tree() without the extras.
