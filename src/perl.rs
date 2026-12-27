@@ -179,6 +179,40 @@ impl Perl {
     /// and `BEGIN` / `UNITCHECK` / `CHECK` blocks are only kept when
     /// [`save_begin_blocks`](Perl::save_begin_blocks) was turned on
     /// first.
+    ///
+    /// # Reporting at the end of the run
+    ///
+    /// A tool that reports from an `END` block (or later) finds both
+    /// lists empty: perl takes each `INIT` and `END` block off its
+    /// list as it calls it, and frees it when it returns. To have
+    /// them at report time, copy the lists while they are still
+    /// full, and take a reference to each block so that it survives
+    /// being run ([`Cv::refcnt_inc`](crate::Cv::refcnt_inc)):
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// # let perl = Perl::new();
+    /// let keep = |phase| -> Vec<Cv> {
+    ///     perl.special_blocks(phase).iter().map(Cv::refcnt_inc).collect()
+    /// };
+    /// let inits = keep(Phase::Init);
+    /// let ends = keep(Phase::End);
+    /// ```
+    ///
+    /// The moment to do this is after the program has been compiled
+    /// and before the first `INIT` block runs. An embedder has it
+    /// between `parse` and `run`. An XS module loaded with `-M` or
+    /// `use` gets it from an `INIT` block of its own, calling into
+    /// the module: the module is compiled before the program, so its
+    /// block is the first to run, and by then the lists are complete
+    /// (a block that a later `require` or string eval adds is the
+    /// exception).
+    ///
+    /// Without the references the copied handles dangle as soon as
+    /// the blocks have run — unless
+    /// [`save_begin_blocks`](Perl::save_begin_blocks) is on, which as
+    /// a side effect stops perl from freeing `INIT` and `END` blocks
+    /// too. Do not rely on that; take the references.
     pub fn special_blocks(&self, phase: Phase) -> Vec<crate::Cv> {
         let p = self.as_ptr();
         let pick = |live: *mut libperl_sys::AV, saved: *mut libperl_sys::AV| {

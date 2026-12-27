@@ -1,7 +1,8 @@
 //! `Op` newtype — a non-null handle to a node of a Perl OP tree, plus
-//! the two iterators every OP-tree walker needs: execution order
-//! ([`OpNextIter`], the `op_next` chain) and tree order
-//! ([`OpSiblingIter`], the `OpSIBLING` chain).
+//! the iterators every OP-tree walker needs: execution order
+//! ([`OpNextIter`], the `op_next` chain), one level of tree order
+//! ([`OpSiblingIter`], the `OpSIBLING` chain) and a whole tree
+//! ([`OpTreeIter`], preorder).
 //!
 //! This is the OP-tree slice of "Step 2" in `docs/plan/README.md`,
 //! extracted from the raw layers that grew downstream
@@ -22,7 +23,10 @@
 use std::ffi::CStr;
 use std::ptr::NonNull;
 
-use libperl_sys::{OP, OPf_KIDS, PL_op_name, opcode, unop};
+use libperl_sys::{OP, OPf_KIDS, PADOFFSET, PL_op_name, opcode, pmop, unop};
+
+#[cfg(perlapi_ver26)]
+use libperl_sys::logop;
 
 // `OPclass` (and `Perl_op_class`) first appeared in perl 5.26.
 #[cfg(perlapi_ver26)]
@@ -115,6 +119,46 @@ impl Op {
         unsafe { (*self.0.as_ptr()).op_flags }
     }
 
+    /// `op_private`: the op-specific flag byte (`OPpLVAL_INTRO`,
+    /// `OPpENTERSUB_AMPER`, ... — which bits mean what depends on the
+    /// op type).
+    #[inline]
+    pub fn private(&self) -> u8 {
+        unsafe { (*self.0.as_ptr()).op_private }
+    }
+
+    /// `op_targ`. What it holds depends on the op: for most ops the
+    /// pad offset of the op's target or lexical, and for an op the
+    /// optimiser nulled out (`OP_NULL`) the type the op used to have —
+    /// see [`nulled_opcode`](Op::nulled_opcode) for that case.
+    #[inline]
+    pub fn targ(&self) -> PADOFFSET {
+        unsafe { (*self.0.as_ptr()).op_targ }
+    }
+
+    /// For an op the optimiser nulled out, the type it had before:
+    /// `Some(OP_NEXTSTATE)` for an ex-nextstate, `Some(OP_RV2AV)` for
+    /// an ex-rv2av, and so on. `None` for a live op, and for an
+    /// `OP_NULL` that never was anything else (`op_targ` is 0).
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// /// The op's type, seeing through `OP_NULL`.
+    /// fn original(op: Op) -> Option<opcode> {
+    ///     op.nulled_opcode().or_else(|| op.opcode())
+    /// }
+    /// ```
+    pub fn nulled_opcode(&self) -> Option<opcode> {
+        if self.op_type_raw() != opcode::OP_NULL as u32 {
+            return None;
+        }
+        let was = self.targ() as u32;
+        if was == 0 {
+            return None;
+        }
+        opcode::try_from(was).ok()
+    }
+
     /// Next op in execution order (`op_next`), or `None` at the end
     /// of the chain.
     #[inline]
@@ -144,9 +188,63 @@ impl Op {
 
     /// Iterate this op's children in tree order (first child, then
     /// its siblings). Empty for kid-less ops.
+    ///
+    /// One level only. To visit a whole tree prefer
+    /// [`walk`](Op::walk) to recursing over `kids()` by hand: the
+    /// replacement code of `s///e` is not a kid of anything
+    /// ([`pm_replroot`](Op::pm_replroot)), and a hand-written
+    /// recursion skips it without any sign of trouble.
     #[inline]
     pub fn kids(&self) -> OpSiblingIter {
         OpSiblingIter { cur: self.first() }
+    }
+
+    /// The replacement side of a substitution, when it has to be
+    /// computed (`op_pmreplroot` of the `subst` op): the root of a
+    /// separate little tree holding the code of `s/.../.../e`, or the
+    /// string expression of an interpolating `s/.../<$1>/`. `None`
+    /// for every other op, and for a substitution whose replacement
+    /// is a constant string.
+    ///
+    /// This tree is **not** among the op's [`kids`](Op::kids), so a
+    /// walk over `kids()` alone misses the statements in it; use
+    /// [`walk`](Op::walk), which includes it.
+    ///
+    /// Only answered for `OP_SUBST`: the field is a union, and on
+    /// `split` (and `pushre` before 5.26) it holds a pad offset or a
+    /// GV, not an op.
+    pub fn pm_replroot(&self) -> Option<Op> {
+        if self.op_type_raw() != opcode::OP_SUBST as u32 {
+            return None;
+        }
+        Op::from_raw(unsafe { (*(self.0.as_ptr() as *const pmop)).op_pmreplrootu.op_pmreplroot })
+    }
+
+    /// Iterate the whole tree under (and including) this op in tree
+    /// order (preorder): an op, then each of its [`kids`](Op::kids)
+    /// with everything below it, then — for `s///e` — the replacement
+    /// code ([`pm_replroot`](Op::pm_replroot)). This is the order of
+    /// `B::walkoptree`, and follows the source text closely enough
+    /// that statements come out in source order.
+    ///
+    /// The siblings of the starting op are not visited. Unlike
+    /// [`next_iter`](Op::next_iter) the walk always terminates: tree
+    /// links have no cycles.
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// fn count_statements(root: Op) -> usize {
+    ///     root.walk()
+    ///         .filter(|op| matches!(op.opcode(), Some(opcode::OP_NEXTSTATE | opcode::OP_DBSTATE)))
+    ///         .count()
+    /// }
+    /// ```
+    #[inline]
+    pub fn walk(&self) -> OpTreeIter {
+        OpTreeIter {
+            root: Some(*self),
+            stack: Vec::new(),
+        }
     }
 
     /// Iterate in execution order starting from (and including) this
@@ -172,6 +270,20 @@ impl Op {
     #[inline]
     pub fn class(&self, perl: &Perl) -> OPclass {
         unsafe { crate::thx_call!(perl, Perl_op_class, self.0.as_ptr()) }
+    }
+
+    /// Where a logical op jumps when it does not fall through
+    /// (`op_other` of a LOGOP): the right-hand side of `&&` / `||` /
+    /// `//`, the "true" branch of `cond_expr`, the body of `grep` /
+    /// `map`, and so on. `None` for ops that are not LOGOPs.
+    ///
+    /// Only on perl 5.26+, because it asks [`class`](Op::class).
+    #[cfg(perlapi_ver26)]
+    pub fn other(&self, perl: &Perl) -> Option<Op> {
+        if self.class(perl) != OPclass::OPclass_LOGOP {
+            return None;
+        }
+        Op::from_raw(unsafe { (*(self.0.as_ptr() as *const logop)).op_other })
     }
 
     /// Whether this op is a COP (`nextstate` / `dbstate`), including
@@ -233,6 +345,47 @@ impl Iterator for OpSiblingIter {
     fn next(&mut self) -> Option<Op> {
         let op = self.cur?;
         self.cur = op.sibling();
+        Some(op)
+    }
+}
+
+/// Whole-tree iterator in tree order (preorder), yielded by
+/// [`Op::walk`].
+pub struct OpTreeIter {
+    /// The starting op, until it has been yielded. Kept apart from
+    /// `stack` because its siblings must not be followed.
+    root: Option<Op>,
+    /// Ops still to visit; each stands for itself and the siblings
+    /// after it.
+    stack: Vec<Op>,
+}
+
+impl OpTreeIter {
+    /// Queue what lies below `op`. Pushed in reverse, so the kids
+    /// come off the stack before the `s///e` replacement code.
+    fn descend(&mut self, op: Op) {
+        if let Some(repl) = op.pm_replroot() {
+            self.stack.push(repl);
+        }
+        if let Some(kid) = op.first() {
+            self.stack.push(kid);
+        }
+    }
+}
+
+impl Iterator for OpTreeIter {
+    type Item = Op;
+
+    fn next(&mut self) -> Option<Op> {
+        if let Some(root) = self.root.take() {
+            self.descend(root);
+            return Some(root);
+        }
+        let op = self.stack.pop()?;
+        if let Some(sib) = op.sibling() {
+            self.stack.push(sib);
+        }
+        self.descend(op);
         Some(op)
     }
 }

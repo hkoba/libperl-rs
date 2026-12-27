@@ -3,6 +3,8 @@
 //! the anonymous subs nested in any of them — and count the
 //! statements and branch points of those defined in the script file.
 //! This is the scan a coverage tool does once per process (GH-31).
+//! Nested subs are shown indented under the CV that holds them
+//! (GH-37).
 //!
 //! ```text
 //! cargo run --example walker_all_cvs -- -e 'my $f = sub { $_[0] ? 1 : 2 }; sub g { $f->(1) } END { g() }'
@@ -18,25 +20,28 @@ struct Counts {
     decisions: usize,
 }
 
-fn count(op: Op, c: &mut Counts) {
-    // Match on the opcode, not on `op.name()`: no string compares.
-    match op.opcode() {
-        Some(opcode::OP_NEXTSTATE | opcode::OP_DBSTATE) => c.statements += 1,
-        Some(
-            opcode::OP_AND
-            | opcode::OP_OR
-            | opcode::OP_DOR
-            | opcode::OP_XOR
-            | opcode::OP_COND_EXPR
-            | opcode::OP_ANDASSIGN
-            | opcode::OP_ORASSIGN
-            | opcode::OP_DORASSIGN,
-        ) => c.decisions += 1,
-        _ => {}
+fn count(root: Op) -> Counts {
+    let mut c = Counts::default();
+    // `walk()` rather than a recursion over `kids()`: it also goes
+    // into the code of `s///e`, which is not a kid of anything.
+    for op in root.walk() {
+        // Match on the opcode, not on `op.name()`: no string compares.
+        match op.opcode() {
+            Some(opcode::OP_NEXTSTATE | opcode::OP_DBSTATE) => c.statements += 1,
+            Some(
+                opcode::OP_AND
+                | opcode::OP_OR
+                | opcode::OP_DOR
+                | opcode::OP_XOR
+                | opcode::OP_COND_EXPR
+                | opcode::OP_ANDASSIGN
+                | opcode::OP_ORASSIGN
+                | opcode::OP_DORASSIGN,
+            ) => c.decisions += 1,
+            _ => {}
+        }
     }
-    for kid in op.kids() {
-        count(kid, c);
-    }
+    c
 }
 
 fn main() {
@@ -49,7 +54,8 @@ fn main() {
     let main_file = sv0.pv(&perl).to_vec();
 
     let mut walker = CvWalker::new(&perl);
-    walker.walk(&mut |cv, origin| {
+    walker.walk_tree(&mut |node| {
+        let (cv, origin) = (node.cv, node.origin);
         // The main program's tree hangs off PL_main_root.
         let root = match origin {
             CvOrigin::Main => perl.main_root(),
@@ -67,17 +73,18 @@ fn main() {
         if !in_script {
             return;
         }
-        let mut c = Counts::default();
-        count(root, &mut c);
+        let c = count(root);
         let name = cv
             .names(&perl)
             .map(|n| n.0)
             .unwrap_or_else(|| "(no name)".to_string());
         println!(
-            "{origin:?} {name}{}: {} statements, {} decisions",
+            "{:indent$}{origin:?} {name}{}: {} statements, {} decisions",
+            "",
             if cv.is_anon() { " [anon]" } else { "" },
             c.statements,
-            c.decisions
+            c.decisions,
+            indent = node.depth * 2
         );
     });
 }
