@@ -28,6 +28,7 @@ exclude = [
 
 [workspace]
 members = ["libperl-sys", "libperl-config", "libperl-proto0", "libperl-macros", "xs-demo-mytest", "xs-demo-mytest2"]
+exclude = ["xs-demo-cpan"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]

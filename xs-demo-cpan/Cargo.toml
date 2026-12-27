@@ -1,0 +1,21 @@
+[package]
+name = "libperl-rs-demo-hello"
+version = "0.1.0"
+edition = "2024"
+description = "Template of a CPAN distribution whose XS part is written in Rust"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libperl-rs = "0.4.6"
+libperl-sys = "0.4.6"
+
+[build-dependencies]
+libperl-config = "0.3.3"
+
+# A distribution is its own cargo workspace. Without this table cargo
+# would look for one in the parent directories, wherever a CPAN client
+# happens to unpack the tarball.
+[workspace]
