@@ -166,6 +166,15 @@ STEP 4 "バージョン bump (libperl-rs / libperl-sys / libperl-macros)" {
         END {exit 1 if not $ok}
     } -- -newVersion=$::newVersion \
         Cargo.toml libperl-sys/Cargo.toml libperl-macros/Cargo.toml
+
+    # libperl-rs が要求する sibling の版も揃える (GH-42)。"^0.4.0" の
+    # ままだと、既存の Cargo.lock を持つ利用者は古い libperl-macros /
+    # libperl-sys のまま新しい libperl-rs をビルドしてしまう。
+    RUN perl -i -s -ple {
+        s/^(libperl-(?:sys|macros) = \{ path = "[^\"]+", version = ")[^\"]+"/$1$newVersion"/
+        and print STDERR "# Updated $ARGV: $_" and ++$ok;
+        END {exit 1 if $ok != 2}
+    } -- -newVersion=$::newVersion Cargo.toml
 }
 
 STEP 5 "bump 後の build 検証 + commit" {
