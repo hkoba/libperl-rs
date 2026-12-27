@@ -289,27 +289,27 @@ impl Op {
     /// Whether this op is a COP (`nextstate` / `dbstate`), including
     /// an optimized-away ex-COP (`OP_NULL` whose `op_targ` records the
     /// original type — the same mapping `op_class` applies).
-    fn is_cop(&self, perl: &Perl) -> bool {
-        #[cfg(perlapi_ver26)]
-        {
-            self.class(perl) == OPclass::OPclass_COP
-        }
-        #[cfg(not(perlapi_ver26))]
-        {
-            let _ = perl;
-            let mut t = self.op_type_raw();
-            if t == opcode::OP_NULL as u32 {
-                t = unsafe { (*self.0.as_ptr()).op_targ } as u32;
-            }
-            t == opcode::OP_NEXTSTATE as u32 || t == opcode::OP_DBSTATE as u32
-        }
+    ///
+    /// Decided from `op_type` / `op_targ` alone on every perl: no
+    /// call into libperl, so it costs nothing on each op of a walk.
+    #[inline]
+    fn is_cop(&self) -> bool {
+        matches!(
+            self.nulled_opcode().or_else(|| self.opcode()),
+            Some(opcode::OP_NEXTSTATE | opcode::OP_DBSTATE)
+        )
     }
 
     /// View this op as a [`Cop`] when it is one (`nextstate` /
     /// `dbstate`), giving access to its file / line.
+    ///
+    /// Cheap enough for every op of a tree walk:
+    /// `root.walk().filter_map(|op| op.as_cop(perl))`.
     #[inline]
     pub fn as_cop(&self, perl: &Perl) -> Option<Cop> {
-        if self.is_cop(perl) {
+        // `perl` is unused; kept so the signature stays as it was.
+        let _ = perl;
+        if self.is_cop() {
             Cop::from_raw(self.0.as_ptr() as *const libperl_sys::COP)
         } else {
             None

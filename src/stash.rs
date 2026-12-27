@@ -148,7 +148,9 @@ pub enum CvOrigin {
 /// at; [`StashWalker`] alone stops at named subs.
 ///
 /// Each CV is reported once (the seen-set is keyed by CV address and
-/// persists across calls). Closures made from one `sub {...}` are
+/// persists across calls). One kind of CV is left out on purpose: the
+/// prototype of a closure that was installed under a name, which the
+/// named sub stands for (see [`walk_tree`](CvWalker::walk_tree)). Closures made from one `sub {...}` are
 /// separate CVs sharing one op tree, so "once per CV" is not "once
 /// per piece of code": a caller that keys its data by op should
 /// also skip roots it has already seen ([`Cv::root_op`]).
@@ -210,6 +212,29 @@ pub struct CvWalker<'p> {
     seen: HashSet<*mut libperl_sys::CV>,
 }
 
+/// What a descent from one starting point must leave to the others.
+#[derive(Default)]
+struct Reserved {
+    /// The starting points themselves.
+    cvs: HashSet<*mut libperl_sys::CV>,
+    /// Their op trees (`CvROOT`), which closure prototypes share.
+    op_trees: HashSet<*const libperl_sys::OP>,
+}
+
+impl Reserved {
+    /// Whether `inner`, found in a pad while descending from the
+    /// starting point whose op tree is `own_tree`, belongs to another
+    /// starting point.
+    fn holds(&self, inner: &Cv, own_tree: *const libperl_sys::OP) -> bool {
+        if self.cvs.contains(&inner.as_ptr()) {
+            return true;
+        }
+        // Null (an XSUB, a stub) is never in the set.
+        let tree = inner.root();
+        tree != own_tree && self.op_trees.contains(&tree)
+    }
+}
+
 impl<'p> CvWalker<'p> {
     pub fn new(perl: &'p Perl) -> Self {
         CvWalker {
@@ -230,6 +255,14 @@ impl<'p> CvWalker<'p> {
     /// A CV that is both a starting point and in some pad — a named
     /// sub installed with `*foo = sub {...}`, for one — is reported
     /// as the starting point, at depth 0 and without a parent.
+    ///
+    /// The same goes for a closure installed under a name
+    /// (`*foo = sub { ... $lexical ... }`). There the stash holds a
+    /// clone and the pad of the surrounding code holds the prototype
+    /// it was cloned from — two CVs on one op tree. The clone is
+    /// reported as the starting point, with the subs nested in it
+    /// below it; the prototype is left out, so that the code shows up
+    /// once and under its name.
     pub fn walk_tree(&mut self, emit: &mut dyn FnMut(&CvNode)) {
         let mut roots: Vec<(Cv, CvOrigin)> = Vec::new();
         if let Some(cv) = self.perl.main_cv() {
@@ -243,9 +276,16 @@ impl<'p> CvWalker<'p> {
         StashWalker::new(self.perl).walk_cvs("main", &mut |cv| roots.push((cv, CvOrigin::Named)));
 
         // Keep the descent into one root from claiming another root
-        // that happens to sit in its pad.
-        let reserved: HashSet<*mut libperl_sys::CV> =
-            roots.iter().map(|(cv, _)| cv.as_ptr()).collect();
+        // that happens to sit in its pad — or the closure prototype
+        // another root was cloned from, which shares its op tree.
+        let reserved = Reserved {
+            cvs: roots.iter().map(|(cv, _)| cv.as_ptr()).collect(),
+            op_trees: roots
+                .iter()
+                .map(|(cv, _)| cv.root())
+                .filter(|root| !root.is_null())
+                .collect(),
+        };
         for (cv, origin) in roots {
             self.descend(cv, origin, &reserved, emit);
         }
@@ -262,7 +302,7 @@ impl<'p> CvWalker<'p> {
     /// each CV, as in [`walk_tree`](CvWalker::walk_tree). `cv` itself
     /// is reported at depth 0.
     pub fn visit_tree(&mut self, cv: Cv, origin: CvOrigin, emit: &mut dyn FnMut(&CvNode)) {
-        self.descend(cv, origin, &HashSet::new(), emit);
+        self.descend(cv, origin, &Reserved::default(), emit);
     }
 
     /// Depth-first, parents before children, children in pad order.
@@ -270,9 +310,12 @@ impl<'p> CvWalker<'p> {
         &mut self,
         cv: Cv,
         origin: CvOrigin,
-        reserved: &HashSet<*mut libperl_sys::CV>,
+        reserved: &Reserved,
         emit: &mut dyn FnMut(&CvNode),
     ) {
+        // The op tree being descended from: pad CVs sharing it are
+        // not another starting point's business.
+        let own_tree = cv.root();
         let mut pending = vec![CvNode {
             cv,
             origin,
@@ -295,7 +338,7 @@ impl<'p> CvWalker<'p> {
                 cv.inner_cvs()
                     .into_iter()
                     .rev()
-                    .filter(|inner| !reserved.contains(&inner.as_ptr()))
+                    .filter(|inner| !reserved.holds(inner, own_tree))
                     .map(|inner| CvNode {
                         cv: inner,
                         origin: CvOrigin::Inner,

@@ -34,8 +34,10 @@ exclude = ["xs-demo-cpan"]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-libperl-sys = { path = "./libperl-sys", version = "^0.4.0" }
-libperl-macros = { path = "./libperl-macros", version = "^0.4.0" }
+# Siblings are released together: ask for at least the versions this
+# release ships with (publish.tcl STEP 4 keeps these in step; GH-42).
+libperl-sys = { path = "./libperl-sys", version = "0.4.8" }
+libperl-macros = { path = "./libperl-macros", version = "0.4.8" }
 
 [build-dependencies]
 libperl-config = { path = "./libperl-config", version = "^0.3.2" }

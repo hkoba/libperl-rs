@@ -55,6 +55,13 @@ jobs:
     - name: Run example tests
       run: cargo test --examples
 
+    # The code #[xs_sub] / xs_boot! generate must not trip clippy's
+    # deny-by-default lints in a user's crate (GH-39). `-A warnings`
+    # leaves only those: warn-level lints come and go with the
+    # toolchain and are not what this step is about.
+    - name: Clippy on the XS demo crates (macro output)
+      run: cargo clippy -p Mytest -p Mytest2 -- --no-deps -A warnings
+
     - name: Show skip-list status on failure
       if: failure()
       run: |

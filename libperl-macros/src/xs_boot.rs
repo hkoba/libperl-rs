@@ -232,6 +232,8 @@ pub fn xs_boot(input: TokenStream) -> TokenStream {
     };
 
     let expanded = quote! {
+        // Only perl calls this, with its own pointers (GH-39).
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         #[unsafe(no_mangle)]
         pub extern "C" fn #boot_ident( #boot_params ) {
             #null_check

@@ -746,7 +746,11 @@ pub fn xs_sub(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let trampoline = quote! {
         #body_fn
 
+        // perl is the only caller, with the pointers it passes; clippy's
+        // deny-by-default lint would otherwise fail the user's crate for
+        // code they did not write (GH-39).
         #[allow(unused_variables, unreachable_code)]
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub extern "C" fn #fn_name( #trampoline_params ) {
             #null_check
 
