@@ -165,10 +165,8 @@ fn maybe_pair(my_perl: &Perl, keep: IV) -> Option<Rv<Av>> {
 #[xs_sub]
 fn sum_iv(my_perl: &Perl, av: &Av) -> IV {
     let mut acc: IV = 0;
-    for slot in av.iter(my_perl) {
-        if let Some(sv) = slot {
-            acc += sv.iv(my_perl);
-        }
+    for sv in av.iter(my_perl).flatten() {
+        acc += sv.iv(my_perl);
     }
     acc
 }
