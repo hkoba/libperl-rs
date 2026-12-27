@@ -67,6 +67,16 @@ about cargo.
 - **The rule always runs.** `make` calls cargo every time and lets
   cargo decide what is out of date. The script leaves an unchanged
   `.so` alone.
+- **Measure start-up on the installed layout, not on `blib`.** With
+  `-Mblib` or `-Iblib/lib -Iblib/arch` — which is how `make test`
+  runs — the `.pm` and the shared object are in different `@INC`
+  directories. `XSLoader::load` looks for the object only next to the
+  `.pm`, does not find it, and falls back to `DynaLoader`, which
+  loads `DynaLoader.pm`, `Config.pm` and more: several milliseconds
+  that an installed module never pays (about 6 ms on the machine this
+  was measured on, against 1.7 ms for loading the installed module).
+  Everything works either way; only timings taken under `blib`
+  mislead.
 
 ## Adapting it
 
