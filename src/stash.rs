@@ -170,7 +170,9 @@ pub enum CvOrigin {
 /// process. A tool that needs stable positions (a coverage database,
 /// say) should collect the [`CvNode`]s and sort the named subs — with
 /// their nested CVs, which [`CvNode::depth`] delimits — by something
-/// of its own, such as file, line and name.
+/// of its own, such as file, line and name. Or sort the starting
+/// points beforehand: [`default_roots`](CvWalker::default_roots) and
+/// [`walk_tree_from`](CvWalker::walk_tree_from).
 ///
 /// # What is not found
 ///
@@ -179,6 +181,10 @@ pub enum CvOrigin {
 /// already ran without [`Perl::save_begin_blocks`], the file-level
 /// code of a `require`d file once it has returned, and string evals
 /// that are not running.
+///
+/// A caller that kept such a CV alive itself ([`Cv::refcnt_inc`]) can
+/// add it to the starting points with
+/// [`walk_tree_from`](CvWalker::walk_tree_from).
 ///
 /// ```no_run
 /// # use libperl_rs::*;
@@ -264,6 +270,19 @@ impl<'p> CvWalker<'p> {
     /// below it; the prototype is left out, so that the code shows up
     /// once and under its name.
     pub fn walk_tree(&mut self, emit: &mut dyn FnMut(&CvNode)) {
+        let roots = self.default_roots();
+        self.walk_tree_from(&roots, emit);
+    }
+
+    /// The starting points [`walk`](CvWalker::walk) and
+    /// [`walk_tree`](CvWalker::walk_tree) use, in their order: the
+    /// main program, the phase blocks perl still holds, the named
+    /// subs (see the type\x27s docs).
+    ///
+    /// Meant to be extended, filtered or sorted and then handed to
+    /// [`walk_tree_from`](CvWalker::walk_tree_from). CVs the walker
+    /// has reported already are still listed; walking skips them.
+    pub fn default_roots(&self) -> Vec<(Cv, CvOrigin)> {
         let mut roots: Vec<(Cv, CvOrigin)> = Vec::new();
         if let Some(cv) = self.perl.main_cv() {
             roots.push((cv, CvOrigin::Main));
@@ -274,7 +293,46 @@ impl<'p> CvWalker<'p> {
             }
         }
         StashWalker::new(self.perl).walk_cvs("main", &mut |cv| roots.push((cv, CvOrigin::Named)));
+        roots
+    }
 
+    /// [`walk_tree`](CvWalker::walk_tree) from starting points of the
+    /// caller\x27s choosing, in the order given.
+    ///
+    /// For a tool that holds CVs perl has let go of — `INIT` blocks
+    /// that already ran, a sub that was redefined later — or that
+    /// wants the starting points in an order of its own:
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// # let perl = Perl::new();
+    /// # let kept_inits: Vec<Cv> = Vec::new();
+    /// let mut walker = CvWalker::new(&perl);
+    /// let mut roots = walker.default_roots();
+    /// roots.extend(kept_inits.iter().map(|&cv| (cv, CvOrigin::Phase(Phase::Init))));
+    /// // Stable order: the stash order of the named subs is not.
+    /// roots.sort_by_cached_key(|(cv, _)| (cv.file(), cv.first_cop(&perl).map(|cop| cop.line())));
+    /// walker.walk_tree_from(&roots, &mut |node| {
+    ///     println!("{:?} at depth {}", node.origin, node.depth);
+    /// });
+    /// ```
+    ///
+    /// The starting points give way to one another as in
+    /// [`walk_tree`](CvWalker::walk_tree): one that also sits in the
+    /// pad of another, and the closure prototype one was cloned from,
+    /// are not reported below the other. That is what sets this apart
+    /// from calling [`visit_tree`](CvWalker::visit_tree) once per CV,
+    /// where each call knows nothing of the other starting points.
+    ///
+    /// Each starting point is reported at depth 0 with the origin
+    /// given for it. A CV listed twice, or reported by an earlier
+    /// call, is skipped. Two starting points that share an op tree
+    /// (two closures made from one `sub {...}`, both kept) are
+    /// different CVs and are both reported; the subs nested in that
+    /// code have one prototype each, which comes below the first of
+    /// the two. Telling "same code" apart is the caller\x27s business
+    /// ([`Cv::root_op`]).
+    pub fn walk_tree_from(&mut self, roots: &[(Cv, CvOrigin)], emit: &mut dyn FnMut(&CvNode)) {
         // Keep the descent into one root from claiming another root
         // that happens to sit in its pad — or the closure prototype
         // another root was cloned from, which shares its op tree.
@@ -286,7 +344,7 @@ impl<'p> CvWalker<'p> {
                 .filter(|root| !root.is_null())
                 .collect(),
         };
-        for (cv, origin) in roots {
+        for &(cv, origin) in roots {
             self.descend(cv, origin, &reserved, emit);
         }
     }
@@ -301,6 +359,13 @@ impl<'p> CvWalker<'p> {
     /// [`visit`](CvWalker::visit) with the parent and nesting level of
     /// each CV, as in [`walk_tree`](CvWalker::walk_tree). `cv` itself
     /// is reported at depth 0.
+    ///
+    /// The descent knows of no other starting point, so it reports
+    /// whatever sits in the pads below `cv` — including a named sub
+    /// or a closure prototype that [`walk_tree`](CvWalker::walk_tree)
+    /// would have left to its name. To walk several CVs of your own
+    /// with that rule applied, use
+    /// [`walk_tree_from`](CvWalker::walk_tree_from).
     pub fn visit_tree(&mut self, cv: Cv, origin: CvOrigin, emit: &mut dyn FnMut(&CvNode)) {
         self.descend(cv, origin, &Reserved::default(), emit);
     }
