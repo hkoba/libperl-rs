@@ -2,6 +2,7 @@
 //! with raw pointers — reading `op_targ` / `op_private` / `op_other`,
 //! reaching the replacement code of `s///e`, knowing where a nested
 //! CV sits, and keeping a CV alive.
+//! GH-44: starting points of the caller's own for the CV walk.
 //!
 //! Single `#[test]`: one interpreter per process (see
 //! `introspection.rs`).
@@ -302,6 +303,66 @@ fn tree_walk_and_refs() {
         from_main
             .iter()
             .any(|n| n.depth == 1 && n.cv.root() == tree && n.cv.as_ptr() != closure.as_ptr())
+    );
+
+    // ─── walk_tree_from (GH-44): starting points of the caller ──────
+    // The defaults are what walk_tree starts from, in its order.
+    let fresh = CvWalker::new(&perl);
+    let defaults = fresh.default_roots();
+    let depth0: Vec<(*mut libperl_sys::CV, CvOrigin)> = nodes
+        .iter()
+        .filter(|n| n.depth == 0)
+        .map(|n| (n.cv.as_ptr(), n.origin))
+        .collect();
+    let reported: Vec<(*mut libperl_sys::CV, CvOrigin)> = defaults
+        .iter()
+        .filter(|(cv, origin)| *origin == CvOrigin::Main || !cv.root().is_null())
+        .filter(|(cv, _)| !cv.is_xsub())
+        .map(|(cv, origin)| (cv.as_ptr(), *origin))
+        .collect();
+    assert_eq!(depth0, reported);
+
+    // Our own: the INIT block perl let go of, in front; the main
+    // program — whose pad holds `alias` and the prototype of
+    // `closure` — before the named subs; one root listed twice.
+    let mut roots = vec![(init, CvOrigin::Phase(Phase::Init))];
+    roots.extend(defaults.iter().copied());
+    roots.push((closure, CvOrigin::Named));
+    let mut own: Vec<CvNode> = Vec::new();
+    CvWalker::new(&perl).walk_tree_from(&roots, &mut |n| own.push(*n));
+
+    assert_eq!(own[0].cv.as_ptr(), init.as_ptr(), "order as given");
+    assert_eq!((own[0].origin, own[0].depth), (CvOrigin::Phase(Phase::Init), 0));
+    // The rest is what walk_tree reported: the roots still give way
+    // to one another, and the duplicate is skipped.
+    let key = |n: &CvNode| (n.cv.as_ptr(), n.origin, n.depth, n.parent.map(|p| p.as_ptr()));
+    assert_eq!(
+        own[1..].iter().map(key).collect::<Vec<_>>(),
+        nodes.iter().map(key).collect::<Vec<_>>()
+    );
+
+    // Order is the caller\x27s: named subs first, main program last.
+    // `alias` and `closure` still come under their names.
+    let mut reversed = defaults.clone();
+    reversed.reverse();
+    let mut rev: Vec<CvNode> = Vec::new();
+    CvWalker::new(&perl).walk_tree_from(&reversed, &mut |n| rev.push(*n));
+    assert_eq!(rev.len(), nodes.len());
+    assert_eq!(rev.iter().rfind(|n| n.depth == 0).unwrap().origin, CvOrigin::Main);
+    let on_tree: Vec<&CvNode> = rev.iter().filter(|n| n.cv.root() == closure.root()).collect();
+    assert_eq!(on_tree.len(), 1);
+    assert_eq!((on_tree[0].cv.as_ptr(), on_tree[0].depth), (closure.as_ptr(), 0));
+
+    // Only the roots given count: without the named subs, the main
+    // program\x27s pad is reported as it is.
+    let mut main_only: Vec<CvNode> = Vec::new();
+    CvWalker::new(&perl).walk_tree_from(
+        &[(perl.main_cv().unwrap(), CvOrigin::Main)],
+        &mut |n| main_only.push(*n),
+    );
+    assert_eq!(
+        main_only.iter().map(key).collect::<Vec<_>>(),
+        from_main.iter().map(key).collect::<Vec<_>>()
     );
 
     // walk() is walk_tree() without the extras.
