@@ -1,6 +1,6 @@
 [package]
 name = "libperl-rs"
-version = "0.4.10"
+version = "0.4.11"
 authors = ["Kobayasi, Hiroaki <buribullet@gmail.com>"]
 edition = "2024"
 description = "Embed the Perl 5 runtime in a Rust application — safe wrapper around libperl-sys"
@@ -36,8 +36,8 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 # Siblings are released together: ask for at least the versions this
 # release ships with (publish.tcl STEP 4 keeps these in step; GH-42).
-libperl-sys = { path = "./libperl-sys", version = "0.4.10" }
-libperl-macros = { path = "./libperl-macros", version = "0.4.10" }
+libperl-sys = { path = "./libperl-sys", version = "0.4.11" }
+libperl-macros = { path = "./libperl-macros", version = "0.4.11" }
 
 [build-dependencies]
 libperl-config = { path = "./libperl-config", version = "^0.3.2" }
