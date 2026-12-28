@@ -323,6 +323,21 @@ impl Op {
         Op::from_raw(unsafe { (*(self.0.as_ptr() as *const logop)).op_other })
     }
 
+    /// [`other`](Op::other) without asking whether the op is a LOGOP.
+    ///
+    /// For a pp hook, which knows what it runs on: a hook installed
+    /// on `OP_OR` is only ever entered for `or` ops, so the question
+    /// `other` asks on every call has one answer.
+    ///
+    /// # Safety
+    /// The op must be a LOGOP ([`is_logop`](Op::is_logop)). On any
+    /// other op this reads past the end of a smaller struct or
+    /// returns a field that is not an op.
+    #[inline]
+    pub unsafe fn other_unchecked(&self) -> Option<Op> {
+        Op::from_raw(unsafe { (*(self.0.as_ptr() as *const logop)).op_other })
+    }
+
     /// The pp function this op runs (`op_ppaddr`). Perl copies it
     /// from `PL_ppaddr` when it builds the op, so it is normally the
     /// function of the op's type — or the hook a

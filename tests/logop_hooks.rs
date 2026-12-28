@@ -33,6 +33,9 @@ $r[3] = $t && 9;
 $r[4] = $f ? 1 : 2;
 my $obj = bless \(my $v = 1), 'Counted';
 $obj || note(100);
+my $obj0 = bless \(my $w = 0), 'Counted';
+our $x = ($obj xor $obj0);
+our $y = ($obj xor $obj);
 my @l = last_or(0);
 my $s = last_or(3);
 last_or(1);
@@ -59,6 +62,8 @@ static LOST_REDIRECTS: AtomicUsize = AtomicUsize::new(0);
 static OR: PpHook = PpHook::new();
 static AND: PpHook = PpHook::new();
 static COND: PpHook = PpHook::new();
+static XOR: PpHook = PpHook::new();
+static XORS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Ops redirected to `after_right`, with what they ran before.
@@ -93,7 +98,8 @@ fn logop_seen(perl: &Perl, slot: &PpHook, right_runs_when: Option<bool>) -> *mut
         return unsafe { slot.call_original(perl) };
     }
     let op = perl.current_op().expect("PL_op inside a pp function");
-    if !op.is_logop(perl) || op.other(perl).is_none() {
+    let other = op.other(perl).map(|o| o.as_ptr());
+    if !op.is_logop(perl) || other.is_none() || other != unsafe { op.other_unchecked() }.map(|o| o.as_ptr()) {
         NOT_LOGOP.fetch_add(1, Ordering::Relaxed);
     }
     let operand = perl.stack_top().expect("a logical op has an operand");
@@ -145,6 +151,21 @@ fn hook_and(perl: &Perl) -> *mut OP {
     logop_seen(perl, &AND, Some(true))
 }
 
+/// `xor` has both operands on the stack. Each is asked once, left
+/// first, and replaced by the plain boolean where it sits.
+#[perl_hook]
+fn hook_xor(perl: &Perl) -> *mut OP {
+    if ACTIVE.load(Ordering::Relaxed) {
+        XORS.fetch_add(1, Ordering::Relaxed);
+        for depth in [1, 0] {
+            let operand = perl.stack_peek(depth).expect("xor has two operands");
+            let truth = operand.is_true(perl);
+            unsafe { perl.set_stack_peek(depth, perl.bool_sv(truth)) };
+        }
+    }
+    unsafe { XOR.call_original(perl) }
+}
+
 #[perl_hook]
 fn hook_cond(perl: &Perl) -> *mut OP {
     logop_seen(perl, &COND, None)
@@ -167,6 +188,7 @@ fn logop_hooks_see_operands_and_call_perl() {
         assert!(OR.install(&perl, opcode::OP_OR, hook_or));
         assert!(AND.install(&perl, opcode::OP_AND, hook_and));
         assert!(COND.install(&perl, opcode::OP_COND_EXPR, hook_cond));
+        assert!(XOR.install(&perl, opcode::OP_XOR, hook_xor));
     }
     // The table entry is the hook while it is installed.
     assert_eq!(PpHook::current(opcode::OP_OR) as usize, hook_or as PpAddr as usize);
@@ -242,10 +264,14 @@ fn logop_hooks_see_operands_and_call_perl() {
     assert_eq!(LOST_REDIRECTS.load(Ordering::Relaxed), 0);
     REDIRECTED.with(|r| assert!(r.borrow().is_empty(), "every redirected op was put back"));
 
-    // The hook asked the object once and the original did not ask
-    // again; `note` ran once, from the `?:` hook, and not as the
+    // The `||` hook asked the object once and the original did not
+    // ask again; the `xor` hook asked each of its two operands once,
+    // twice over. `note` ran once, from the `?:` hook, and not as the
     // right-hand side of `$obj || ...`.
-    assert_eq!(iv_of(&perl, "main::asked"), 1);
+    assert_eq!(XORS.load(Ordering::Relaxed), 2);
+    assert_eq!(iv_of(&perl, "main::asked"), 1 + 2 * 2);
+    assert!(perl.get_sv("main::x", 0).unwrap().is_true(&perl), "true xor false");
+    assert!(!perl.get_sv("main::y", 0).unwrap().is_true(&perl), "true xor true");
     assert_eq!(iv_of(&perl, "main::noted"), 1);
 
     // Redirecting single ops did not disturb the program.

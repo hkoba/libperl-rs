@@ -228,7 +228,8 @@ impl Perl {
         crate::Sv::from_raw(unsafe { *sp.sub(depth) })
     }
 
-    /// Replace the value on top of the argument stack with `sv`.
+    /// Replace the value on top of the argument stack with `sv`:
+    /// [`set_stack_peek(0, sv)`](Perl::set_stack_peek).
     ///
     /// What a hook on a logical op does when the operand's truth must
     /// be asked only once (an object with overloaded `bool`, a tied
@@ -236,28 +237,58 @@ impl Perl {
     /// answer in its place before running the original, which then
     /// tests the plain boolean.
     ///
-    /// On a perl built with a reference-counted stack
-    /// (`PERL_RC_STACK`) the slot owns a reference: this takes one on
-    /// `sv` and releases the one on the old value, as
-    /// `rpp_replace_1_1` does. Elsewhere it is a plain store.
-    ///
     /// # Safety
-    /// The stack must not be empty, and whatever pops the slot must be
-    /// content with `sv` in place of the old value. Note that the
+    /// As for [`set_stack_peek`](Perl::set_stack_peek). Note that the
     /// logical ops leave their operand on the stack as their own
     /// result when they do not jump (`$x = $a || $b` yields `$a`
     /// itself): replacing it changes what the expression returns
     /// unless the op is in void or boolean context.
     #[inline]
     pub unsafe fn set_stack_top(&self, sv: crate::Sv) {
+        unsafe { self.set_stack_peek(0, sv) }
+    }
+
+    /// Replace the value `depth` entries below the top of the
+    /// argument stack with `sv` — the slot
+    /// [`stack_peek(depth)`](Perl::stack_peek) reads.
+    ///
+    /// A binary op such as `xor` has both operands on the stack when
+    /// its pp function runs; a hook that asks each one's truth once
+    /// replaces the left one at depth 1 and the right one at depth 0:
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// /// Before the original `pp_xor`: left operand first, as perl
+    /// /// evaluates them.
+    /// unsafe fn ask_once(perl: &Perl) {
+    ///     for depth in [1, 0] {
+    ///         let Some(operand) = perl.stack_peek(depth) else { return };
+    ///         let truth = operand.is_true(perl);
+    ///         unsafe { perl.set_stack_peek(depth, perl.bool_sv(truth)) };
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// On a perl built with a reference-counted stack
+    /// (`PERL_RC_STACK`) the slot owns a reference: this takes one on
+    /// `sv` and releases the one on the old value, as
+    /// `rpp_replace_at` does. Elsewhere it is a plain store.
+    ///
+    /// # Safety
+    /// The stack must hold more than `depth` values (that is,
+    /// `stack_peek(depth)` is `Some`), and whatever reads or pops the
+    /// slot must be content with `sv` in place of the old value.
+    #[inline]
+    pub unsafe fn set_stack_peek(&self, depth: usize, sv: crate::Sv) {
         unsafe {
+            let slot = libperl_sys::PL_stack_sp!(self.as_ptr()).sub(depth);
             #[cfg(perlapi_ver40)]
             {
-                crate::thx_call!(self, rpp_replace_1_1_NN, sv.as_ptr());
+                crate::thx_call!(self, rpp_replace_at_NN, slot, sv.as_ptr());
             }
             #[cfg(not(perlapi_ver40))]
             {
-                *libperl_sys::PL_stack_sp!(self.as_ptr()) = sv.as_ptr();
+                *slot = sv.as_ptr();
             }
         }
     }
