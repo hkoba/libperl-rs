@@ -96,6 +96,11 @@ const NO_OPCODE: u32 = u32::MAX;
 /// - ops built while installed keep calling the hook even after
 ///   [`uninstall`](PpHook::uninstall), which is why the slot keeps the
 ///   original forever.
+///
+/// To redirect *one* op instead of a whole type — for instance the op
+/// that runs after the right-hand side of one particular `||`, to see
+/// the value it left — set that op's own function with
+/// [`Op::set_ppaddr`](crate::Op::set_ppaddr).
 pub struct PpHook {
     orig: AtomicPtr<()>,
     opcode: AtomicU32,
@@ -172,17 +177,24 @@ impl PpHook {
     pub unsafe fn call_original(&self, perl: &Perl) -> *mut OP {
         let orig = self.orig.load(Ordering::Relaxed);
         debug_assert!(!orig.is_null(), "PpHook::call_original before install");
+        unsafe { perl.call_pp(std::mem::transmute::<*mut (), PpAddr>(orig)) }
+    }
+
+    /// The pp function `PL_ppaddr` holds for `op` right now: what perl
+    /// copies into each op of that type it builds from here on. That
+    /// is a hook while a [`PpHook`] is installed on the type, and
+    /// perl's own function otherwise.
+    ///
+    /// This is the table entry, not a slot's remembered original, so
+    /// it needs no slot. Its use is to put an op back on the ordinary
+    /// function for its type after
+    /// [`Op::set_ppaddr`](crate::Op::set_ppaddr), when the value the
+    /// op had before was not kept.
+    #[inline]
+    pub fn current(op: opcode) -> PpAddr {
         unsafe {
-            let orig = std::mem::transmute::<*mut (), PpAddr>(orig);
-            #[cfg(perl_useithreads)]
-            {
-                orig(perl.as_ptr())
-            }
-            #[cfg(not(perl_useithreads))]
-            {
-                let _ = perl;
-                orig()
-            }
+            let slot = (&raw const PL_ppaddr).cast::<Option<PpAddr>>().add(op as usize);
+            (*slot).expect("PL_ppaddr entry is never null")
         }
     }
 }

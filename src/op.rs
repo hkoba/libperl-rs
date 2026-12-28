@@ -23,16 +23,20 @@
 use std::ffi::CStr;
 use std::ptr::NonNull;
 
-use libperl_sys::{OP, OPf_KIDS, PADOFFSET, PL_op_name, opcode, pmop, unop};
-
-#[cfg(perlapi_ver26)]
-use libperl_sys::logop;
+use libperl_sys::{OP, OPf_KIDS, PADOFFSET, PL_op_name, logop, opcode, pmop, unop};
 
 // `OPclass` (and `Perl_op_class`) first appeared in perl 5.26.
 #[cfg(perlapi_ver26)]
 use libperl_sys::OPclass;
 
-use crate::{Cop, Perl};
+use crate::{Cop, Perl, PpAddr, Want};
+
+/// The op-class field of a `PL_opargs` entry (`OA_CLASS_MASK` of
+/// op.h) and the value it has for a LOGOP (`OA_LOGOP`). Both are
+/// shift expressions in C, which bindgen does not carry over; the
+/// values are the same on every perl this crate supports.
+const OA_CLASS_MASK: u32 = 15 << 8;
+const OA_LOGOP: u32 = 3 << 8;
 
 /// Non-null pointer to a Perl `OP`. Same ABI as `*mut OP`.
 ///
@@ -272,18 +276,126 @@ impl Op {
         unsafe { crate::thx_call!(perl, Perl_op_class, self.0.as_ptr()) }
     }
 
+    /// Whether this op is laid out as a LOGOP — `and` / `or` / `dor`
+    /// and their assigning forms, `cond_expr`, `grepwhile` /
+    /// `mapwhile`, `range`, `once`, `entertry`, ... — and so has an
+    /// [`other`](Op::other).
+    ///
+    /// Decided from perl's table of op classes (`PL_opargs`, the
+    /// `OP_CLASS` of op.h) indexed by the op type: no call into
+    /// libperl, so it is cheap enough for a pp hook that runs on every
+    /// `&&`. A custom op is asked through [`class`](Op::class) on
+    /// perl 5.26+, and is never a LOGOP to this function before that.
+    #[inline]
+    pub fn is_logop(&self, perl: &Perl) -> bool {
+        let t = self.op_type_raw();
+        if t == opcode::OP_CUSTOM as u32 {
+            #[cfg(perlapi_ver26)]
+            {
+                return self.class(perl) == OPclass::OPclass_LOGOP;
+            }
+            #[cfg(not(perlapi_ver26))]
+            {
+                let _ = perl;
+                return false;
+            }
+        }
+        if opcode::try_from(t).is_err() {
+            // Not an index into the table.
+            return false;
+        }
+        let args = unsafe { *(&raw const libperl_sys::PL_opargs).cast::<u32>().add(t as usize) };
+        args & OA_CLASS_MASK == OA_LOGOP
+    }
+
     /// Where a logical op jumps when it does not fall through
     /// (`op_other` of a LOGOP): the right-hand side of `&&` / `||` /
     /// `//`, the "true" branch of `cond_expr`, the body of `grep` /
     /// `map`, and so on. `None` for ops that are not LOGOPs.
     ///
-    /// Only on perl 5.26+, because it asks [`class`](Op::class).
-    #[cfg(perlapi_ver26)]
+    /// Asks [`is_logop`](Op::is_logop), which is a table lookup, so
+    /// this can be called from a pp hook on every execution.
+    #[inline]
     pub fn other(&self, perl: &Perl) -> Option<Op> {
-        if self.class(perl) != OPclass::OPclass_LOGOP {
+        if !self.is_logop(perl) {
             return None;
         }
         Op::from_raw(unsafe { (*(self.0.as_ptr() as *const logop)).op_other })
+    }
+
+    /// The pp function this op runs (`op_ppaddr`). Perl copies it
+    /// from `PL_ppaddr` when it builds the op, so it is normally the
+    /// function of the op's type — or the hook a
+    /// [`PpHook`](crate::PpHook) had installed at that moment.
+    /// `None` only for an op that is not fully built.
+    #[inline]
+    pub fn ppaddr(&self) -> Option<PpAddr> {
+        unsafe { (*self.0.as_ptr()).op_ppaddr }
+    }
+
+    /// Make this one op run `f` instead of its current pp function,
+    /// and return what it ran before.
+    ///
+    /// Where a [`PpHook`](crate::PpHook) replaces the function of
+    /// every op of a type, this redirects a single op. It is how a
+    /// hook gets to see what an operand evaluates to: redirect the op
+    /// that runs right after the operand, look at
+    /// [`Perl::stack_top`] there, and carry on with the function that
+    /// was replaced.
+    ///
+    /// ```no_run
+    /// # use libperl_rs::*;
+    /// # use std::cell::Cell;
+    /// thread_local! { static SAVED: Cell<Option<(Op, PpAddr)>> = const { Cell::new(None) }; }
+    ///
+    /// #[perl_hook]
+    /// fn after_operand(perl: &Perl) -> *mut OP {
+    ///     let (op, orig) = SAVED.take().expect("redirected by watch()");
+    ///     let _value = perl.stack_top();
+    ///     unsafe {
+    ///         op.set_ppaddr(orig); // one shot: put the op back
+    ///         perl.call_pp(orig)
+    ///     }
+    /// }
+    ///
+    /// /// From the pp hook of `||`: watch the op that follows the
+    /// /// right-hand side.
+    /// fn watch(or_op: Op) {
+    ///     let Some(after) = or_op.next() else { return };
+    ///     if let Some(orig) = unsafe { after.set_ppaddr(after_operand) } {
+    ///         SAVED.set(Some((after, orig)));
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// If the value returned here is lost, [`PpHook::current`] of the
+    /// op's type gives a function to put back.
+    ///
+    /// # Safety
+    /// `f` must behave like the pp function of this op's type: leave
+    /// the stacks as it would and return the next op, normally by
+    /// calling the replaced function through [`Perl::call_pp`]. `f`
+    /// must stay loaded for as long as the op can run with it — the
+    /// op is not told when a module is unloaded. The op must be live,
+    /// and no other thread may be running it.
+    ///
+    /// The redirection lives in the op, which is shared by every
+    /// call of the sub it belongs to (recursion included) and, under
+    /// ithreads, is *not* copied when an interpreter is cloned: all
+    /// threads run the same op.
+    #[inline]
+    pub unsafe fn set_ppaddr(&self, f: PpAddr) -> Option<PpAddr> {
+        unsafe { std::mem::replace(&mut (*self.0.as_ptr()).op_ppaddr, Some(f)) }
+    }
+
+    /// The context this op was compiled for (the `OPf_WANT` bits of
+    /// `op_flags`), or `None` when the compiler could not tell: the
+    /// last statement of a sub, for instance, takes the context of
+    /// each call. [`Perl::gimme`] resolves that case at run time for
+    /// the op being executed.
+    #[inline]
+    pub fn want(&self) -> Option<Want> {
+        Want::from_bits(self.flags() as u32)
     }
 
     /// Whether this op is a COP (`nextstate` / `dbstate`), including
