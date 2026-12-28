@@ -154,6 +154,76 @@ impl Sv {
         unsafe { ::core::slice::from_raw_parts(ptr as *const u8, len as usize) }
     }
 
+    // ── Truth and flags ────────────────────────────────────────────
+    //
+    // The macrogen helpers behind these differ per perl in whether
+    // they take the interpreter and in what they return (`bool`,
+    // `U32`); the methods give them one shape.
+
+    /// Whether the value is true, as `if ($sv)` decides it (`SvTRUE`).
+    ///
+    /// This is a real evaluation, not a flag read: it runs get-magic
+    /// (a tied scalar's `FETCH`) and an object's overloaded `bool`,
+    /// so it can run Perl code, and asking twice can give two answers
+    /// or two side effects. If that code dies, perl unwinds with
+    /// `longjmp` straight through the Rust frames that called this —
+    /// keep nothing with a destructor alive across the call in a
+    /// hook. [`is_gmagical`](Sv::is_gmagical) and
+    /// [`has_amagic`](Sv::has_amagic) tell in advance whether either
+    /// can happen.
+    #[inline]
+    pub fn is_true(&self, perl: &Perl) -> bool {
+        unsafe {
+            #[cfg(perlapi_ver34)]
+            {
+                crate::thx_call!(perl, SvTRUE, self.0.as_ptr())
+            }
+            // The inline `SvTRUE` family dates from 5.32 and is only
+            // generated from 5.34 on; the function behind the old
+            // macro gives the same answer.
+            #[cfg(not(perlapi_ver34))]
+            {
+                crate::thx_call!(
+                    perl,
+                    Perl_sv_2bool_flags,
+                    self.0.as_ptr(),
+                    libperl_sys::SV_GMAGIC as _
+                )
+            }
+        }
+    }
+
+    /// Whether the value is defined (`SvOK`): it holds a number, a
+    /// string or a reference. A flag read — for a tied or otherwise
+    /// magical scalar it describes what the last `FETCH` left, not
+    /// what the next one would return.
+    #[inline]
+    pub fn is_ok(&self) -> bool {
+        unsafe { libperl_sys::SvOK(self.0.as_ptr()) as u32 != 0 }
+    }
+
+    /// Whether the value is a reference (`SvROK`). [`kind`](Sv::kind)
+    /// also gives the referent.
+    #[inline]
+    pub fn is_rok(&self) -> bool {
+        unsafe { libperl_sys::SvROK(self.0.as_ptr()) as u32 != 0 }
+    }
+
+    /// Whether the value is a reference to an object whose class
+    /// overloads operators (`SvAMAGIC`) — so that its truth, string
+    /// and number may each be computed by Perl code.
+    #[inline]
+    pub fn has_amagic(&self) -> bool {
+        unsafe { libperl_sys::SvAMAGIC(self.0.as_ptr()) as u32 != 0 }
+    }
+
+    /// Whether reading the value runs get-magic first (`SvGMAGICAL`):
+    /// tied scalars, `$1`, elements of `%ENV`, ...
+    #[inline]
+    pub fn is_gmagical(&self) -> bool {
+        unsafe { libperl_sys::SvGMAGICAL(self.0.as_ptr()) as u32 != 0 }
+    }
+
     /// Classify this SV as a [`SvKind`] — the rebuilt version of
     /// proto0's `Sv` extraction enum (Step 2 in `docs/plan/README.md`).
     /// Pure struct/flag reads via macrogen accessors; no magic is
@@ -202,6 +272,16 @@ impl Sv {
             let raw = crate::thx_call!(perl, Perl_sv_2mortal, raw);
             Sv::from_raw_unchecked(raw)
         }
+    }
+}
+
+/// Shows the address only: reading the value needs the interpreter
+/// (and may run magic). Present so that `Sv` can sit inside types
+/// that are printed, such as the `Result` of
+/// [`Perl::call_sv`](crate::Perl::call_sv).
+impl std::fmt::Debug for Sv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Sv({:p})", self.0.as_ptr())
     }
 }
 

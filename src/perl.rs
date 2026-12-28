@@ -161,6 +161,134 @@ impl Perl {
         crate::Cop::from_raw(libperl_sys::PL_curcop!(self.as_ptr()))
     }
 
+    /// Run the pp function `f` on the interpreter as it stands, and
+    /// return what it returns (the next op). This is the call a hook
+    /// makes to carry on with a function it replaced through
+    /// [`Op::set_ppaddr`](crate::Op::set_ppaddr); it hides the
+    /// difference between threaded and non-threaded perls, whose pp
+    /// functions take different arguments.
+    ///
+    /// # Safety
+    /// `PL_op` and the stacks must be what `f` expects — in practice,
+    /// call it from a pp function that was entered for the same op,
+    /// before changing anything `f` reads.
+    #[inline]
+    pub unsafe fn call_pp(&self, f: crate::PpAddr) -> *mut libperl_sys::OP {
+        unsafe {
+            #[cfg(perl_useithreads)]
+            {
+                f(self.as_ptr())
+            }
+            #[cfg(not(perl_useithreads))]
+            {
+                f()
+            }
+        }
+    }
+
+    /// The value on top of the argument stack (`*PL_stack_sp`), or
+    /// `None` when the current stack is empty.
+    ///
+    /// Inside a pp hook, before the original runs, this is the op's
+    /// last operand: the left-hand side for `and` / `or` / `dor`, the
+    /// condition for `cond_expr`, and — when the hook sits on the op
+    /// *after* an expression (see
+    /// [`Op::set_ppaddr`](crate::Op::set_ppaddr)) — the value that
+    /// expression produced.
+    ///
+    /// Only a look: the value stays on the stack and its reference
+    /// count is untouched. It is valid until the stack slot is popped
+    /// or overwritten, so use it before calling the original.
+    #[inline]
+    pub fn stack_top(&self) -> Option<crate::Sv> {
+        self.stack_peek(0)
+    }
+
+    /// The value `depth` entries below the top of the argument stack:
+    /// `stack_peek(0)` is [`stack_top`](Perl::stack_top),
+    /// `stack_peek(1)` the left operand of a binary op such as `xor`.
+    /// `None` when the stack does not go that deep.
+    ///
+    /// The stack is not divided by op: asking deeper than the running
+    /// op's own operands returns values that belong to enclosing
+    /// expressions.
+    #[inline]
+    pub fn stack_peek(&self, depth: usize) -> Option<crate::Sv> {
+        let p = self.as_ptr();
+        let sp = libperl_sys::PL_stack_sp!(p);
+        let base = libperl_sys::PL_stack_base!(p);
+        if sp.is_null() || base.is_null() {
+            return None;
+        }
+        // Slot 0 is a guard (`&PL_sv_undef`), never a value.
+        let height = unsafe { sp.offset_from(base) };
+        if height <= 0 || depth >= height as usize {
+            return None;
+        }
+        crate::Sv::from_raw(unsafe { *sp.sub(depth) })
+    }
+
+    /// Replace the value on top of the argument stack with `sv`.
+    ///
+    /// What a hook on a logical op does when the operand's truth must
+    /// be asked only once (an object with overloaded `bool`, a tied
+    /// scalar): ask it, then put [`bool_sv`](Perl::bool_sv) of the
+    /// answer in its place before running the original, which then
+    /// tests the plain boolean.
+    ///
+    /// On a perl built with a reference-counted stack
+    /// (`PERL_RC_STACK`) the slot owns a reference: this takes one on
+    /// `sv` and releases the one on the old value, as
+    /// `rpp_replace_1_1` does. Elsewhere it is a plain store.
+    ///
+    /// # Safety
+    /// The stack must not be empty, and whatever pops the slot must be
+    /// content with `sv` in place of the old value. Note that the
+    /// logical ops leave their operand on the stack as their own
+    /// result when they do not jump (`$x = $a || $b` yields `$a`
+    /// itself): replacing it changes what the expression returns
+    /// unless the op is in void or boolean context.
+    #[inline]
+    pub unsafe fn set_stack_top(&self, sv: crate::Sv) {
+        unsafe {
+            #[cfg(perlapi_ver40)]
+            {
+                crate::thx_call!(self, rpp_replace_1_1_NN, sv.as_ptr());
+            }
+            #[cfg(not(perlapi_ver40))]
+            {
+                *libperl_sys::PL_stack_sp!(self.as_ptr()) = sv.as_ptr();
+            }
+        }
+    }
+
+    /// The immortal true or false value (`boolSV`: `&PL_sv_yes` /
+    /// `&PL_sv_no`).
+    #[inline]
+    pub fn bool_sv(&self, b: bool) -> crate::Sv {
+        unsafe { crate::Sv::from_raw_unchecked(crate::thx_call!(self, boolSV, b)) }
+    }
+
+    /// The context the running op is in (`GIMME_V`): what the op was
+    /// compiled for ([`Op::want`](crate::Op::want)) when the compiler
+    /// knew, and otherwise the context the enclosing sub was called
+    /// in. Outside any sub that leaves void context.
+    ///
+    /// Meaningful inside a pp hook or an XSUB.
+    #[inline]
+    pub fn gimme(&self) -> Want {
+        #[cfg(perlapi_ver32)]
+        let bits = unsafe { crate::thx_call!(self, Perl_gimme_V,) } as u32;
+        // `Perl_gimme_V` is 5.32's; before it `GIMME_V` was the macro
+        // `OP_GIMME(PL_op, block_gimme())`.
+        #[cfg(not(perlapi_ver32))]
+        let bits = match self.current_op().and_then(|op| op.want()) {
+            Some(w) => w as u32,
+            None => unsafe { crate::thx_call!(self, Perl_block_gimme,) as u32 },
+        };
+        Want::from_bits(bits).unwrap_or(Want::Void)
+    }
+
     /// Ask perl to keep `BEGIN` / `UNITCHECK` / `CHECK` blocks after
     /// they have run (`PL_savebegin`), so
     /// [`special_blocks`](Perl::special_blocks) can still find them.
@@ -272,6 +400,38 @@ impl Perl {
             crate::thx_call!(self, Perl_get_sv, name.as_ptr(), flags as _)
         };
         crate::Sv::from_raw(sv)
+    }
+}
+
+/// The context an expression is evaluated in: what [`Perl::gimme`]
+/// and [`Op::want`](crate::Op::want) report, and what
+/// [`Perl::call_sv`] is told to call a sub in.
+///
+/// The discriminants are perl's own `G_VOID` / `G_SCALAR` / `G_LIST`
+/// (the same numbers as `OPf_WANT_VOID` / `_SCALAR` / `_LIST`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Want {
+    /// The value is thrown away.
+    Void = libperl_sys::OPf_WANT_VOID as u8,
+    /// One value is wanted.
+    Scalar = libperl_sys::OPf_WANT_SCALAR as u8,
+    /// Any number of values is wanted.
+    List = libperl_sys::OPf_WANT_LIST as u8,
+}
+
+impl Want {
+    /// From the `OPf_WANT` bits of an `op_flags` or the `G_WANT` bits
+    /// of a gimme value; other bits are ignored. `None` when the bits
+    /// are 0, perl's "not known until run time".
+    #[inline]
+    pub fn from_bits(bits: u32) -> Option<Want> {
+        match bits & libperl_sys::OPf_WANT {
+            libperl_sys::OPf_WANT_VOID => Some(Want::Void),
+            libperl_sys::OPf_WANT_SCALAR => Some(Want::Scalar),
+            libperl_sys::OPf_WANT_LIST => Some(Want::List),
+            _ => None,
+        }
     }
 }
 
