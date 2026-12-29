@@ -62,6 +62,23 @@ jobs:
     - name: Clippy on the XS demo crates (macro output)
       run: cargo clippy -p Mytest -p Mytest2 -- --no-deps -A warnings
 
+    # The CPAN template builds with cargo in `make`. `make install` must
+    # only copy: under `sudo make install` a second cargo run would
+    # compile everything again as root (GH-51).
+    - name: "xs-demo-cpan: make install must not run cargo"
+      working-directory: xs-demo-cpan
+      run: |
+        perl Makefile.PL
+        make
+        make test
+        make install DESTDIR="$RUNNER_TEMP/xs-demo-cpan-dest" > install.log 2>&1 || { cat install.log; exit 1; }
+        cat install.log
+        if grep -i cargo install.log; then
+          echo "::error::make install ran cargo"
+          exit 1
+        fi
+        find "$RUNNER_TEMP/xs-demo-cpan-dest" -name 'Hello.*' | grep -q 'auto/LibPerlRs/Demo/Hello/Hello\.'
+
     - name: Show skip-list status on failure
       if: failure()
       run: |

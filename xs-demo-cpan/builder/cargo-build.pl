@@ -25,7 +25,7 @@ my $manifest = abs_path('Cargo.toml') or die "$0: no Cargo.toml here\n";
 # only reliable way to learn that: the directory depends on
 # CARGO_TARGET_DIR, cargo configuration and --target, and the file
 # name on the platform.
-open my $cargo, '-|', 'cargo', 'build', '--release',
+open my $cargo, '-|', $ENV{CARGO} || 'cargo', 'build', '--release',
     '--message-format=json-render-diagnostics', @cargo_args
     or die "$0: cannot run cargo: $!\n";
 
