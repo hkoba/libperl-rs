@@ -5,6 +5,7 @@ Makefile.PL
 README.md
 build.rs
 builder/cargo-build.pl
+builder/min-rust-version.pl
 lib/LibPerlRs/Demo/Hello.pm
 src/lib.rs
 t/01_hello.t
