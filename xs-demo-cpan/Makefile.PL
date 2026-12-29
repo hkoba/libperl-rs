@@ -8,9 +8,10 @@ use ExtUtils::MakeMaker;
 my $MIN_CARGO_VERSION = '1.88';
 
 # The XS part is built by cargo. Where that cannot work there is
-# nothing to build: leave no Makefile, which CPAN clients read as a
-# failed configure and CPAN testers as "this platform cannot build the
-# distribution" (NA), not as a failure of the module.
+# nothing to build: leave no Makefile and exit with status 0, as
+# check_lib_or_exit of Devel::CheckLib does. CPAN clients see no
+# Makefile and report a failed configure; CPAN testers do not send a
+# FAIL report, which a die here could provoke.
 sub cannot_build {
     warn @_, "\n", "No Makefile written.\n";
     exit 0;

@@ -69,10 +69,11 @@ about cargo.
   than `$MIN_CARGO_VERSION`, `perl.h` is not installed, perl has no
   shared libperl (`useshrplib`; with a static `libperl.a` that is not
   position independent the link fails with "recompile with -fPIC"), or
-  libclang is not found. CPAN clients report that as a failed
-  configure, and CPAN testers as "not applicable" rather than as a
-  failure of the module. The last two checks are guesses;
-  `RUST_XS_SKIP_CHECKS=1` skips them.
+  libclang is not found. It exits with status 0, as
+  `check_lib_or_exit` of Devel::CheckLib does: CPAN clients see no
+  Makefile and report a failed configure, and CPAN testers do not
+  send a FAIL report, which a `die` could provoke. The last two
+  checks are guesses; `RUST_XS_SKIP_CHECKS=1` skips them.
 - **Which cargo.** `Makefile.PL` and `builder/cargo-build.pl` run the
   program named by the `CARGO` environment variable, or `cargo`. Set
   it for both `perl Makefile.PL` and `make`.
