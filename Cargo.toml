@@ -30,9 +30,6 @@ exclude = [
 members = ["libperl-sys", "libperl-config", "libperl-proto0", "libperl-macros", "xs-demo-mytest", "xs-demo-mytest2"]
 exclude = ["xs-demo-cpan"]
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
 [dependencies]
 # Siblings are released together: ask for at least the versions this
 # release ships with (publish.tcl STEP 4 keeps these in step; GH-42).

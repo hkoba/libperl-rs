@@ -9,6 +9,8 @@
 //!
 //! - emit `cargo:rustc-link-search` / `rustc-link-lib` / `rustc-link-arg`
 //!   from `$Config{ccopts}` and `$Config{ldopts}`,
+//!   for a shared or a static libperl (see
+//!   [`PerlConfig::emit_cargo_ldopts`]),
 //! - expose feature toggles like `cfg(perl_useithreads)` based on
 //!   `$Config{useithreads}`,
 //! - emit per-API-version cfgs (`cfg(perlapi_ver26)` ...

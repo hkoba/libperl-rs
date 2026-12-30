@@ -37,6 +37,20 @@ coverage). CI exercises Perl 5.30 / 5.32 / 5.34 / 5.36 / 5.38 /
   pre-extracted apidoc snapshot from GitHub Releases — see that
   crate's README).
 
+### Shared or static libperl
+
+Both work, and which one a perl has is detected (`useshrplib`).
+
+With a perl whose libperl is static (the default of perl-build,
+perlbrew and plenv), a package that builds an executable (a binary, a
+test, an example) has to call
+`libperl_config::PerlConfig::emit_cargo_ldopts()` from its own
+`build.rs`. The link arguments differ per product: an executable takes
+the whole of `libperl.a` and exports its symbols, an XS module (a
+cdylib) takes no libperl at all. Cargo lets a build script set such
+arguments only for the targets of its own package. See the
+[libperl-config README](./libperl-config/README.md).
+
 ## Quick test
 
 ```bash

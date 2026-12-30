@@ -20,10 +20,6 @@ links = "perl"
 disable-tag = true
 disable-push = true
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
-
 [dependencies]
 libc = "0.2.182"
 phf = { version = "0.11", features = ["macros"] }
