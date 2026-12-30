@@ -119,3 +119,68 @@ jobs:
           - '5'
         target:
           - { name: Linux, os: ubuntu-24.04, triple: x86_64-unknown-linux-gnu }
+
+  # A perl with a static libperl (useshrplib=false), which is what
+  # perl-build, perlbrew and plenv build by default (GH-53). The perls
+  # of actions-setup-perl have a shared one, so this job builds its own
+  # with perl's default Configure.
+  static-libperl:
+
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        threaded: [ true, false ]
+
+    env:
+      PERL_VERSION: '5.42.0'
+      PERL_PREFIX: /home/runner/perl-static
+
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y llvm-dev libclang-dev clang libnsl-dev libc6-dev build-essential
+
+    - name: Cache the static perl
+      id: perl-cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ env.PERL_PREFIX }}
+        key: static-perl-${{ env.PERL_VERSION }}-threaded-${{ matrix.threaded }}-ubuntu-24.04-v1
+
+    - name: Build perl with a static libperl
+      if: steps.perl-cache.outputs.cache-hit != 'true'
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -sSfO "https://www.cpan.org/src/5.0/perl-$PERL_VERSION.tar.gz"
+        tar xzf "perl-$PERL_VERSION.tar.gz"
+        cd "perl-$PERL_VERSION"
+        sh Configure -des -Dprefix="$PERL_PREFIX" -Dman1dir=none -Dman3dir=none \
+          ${{ matrix.threaded && '-Dusethreads' || '' }} > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
+        make -j"$(nproc)" > make.log 2>&1 || { tail -50 make.log; exit 1; }
+        make install > install.log 2>&1 || { tail -50 install.log; exit 1; }
+
+    - name: Use the static perl
+      run: |
+        echo "$PERL_PREFIX/bin" >> "$GITHUB_PATH"
+        echo "PERL=$PERL_PREFIX/bin/perl" >> "$GITHUB_ENV"
+
+    - name: Show the perl
+      run: |
+        perl -V:version -V:useshrplib -V:useithreads -V:libperl
+        test "$(perl -MConfig -e 'print $Config{useshrplib}')" = false
+
+    - name: Build
+      run: cargo build --verbose
+
+    # Includes the XS demo crates (cdylibs loaded by this perl) and
+    # tests/load_xs_module.rs (an embedded perl loading an XS module).
+    - name: Run tests
+      run: cargo test --workspace
+
+    - name: Run example tests
+      run: cargo test --examples

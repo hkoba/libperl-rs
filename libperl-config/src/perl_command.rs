@@ -78,6 +78,9 @@ impl PerlCommand {
            .collect())
     }
 
+    /// Emits link directives for a perl with a shared libperl. Use
+    /// [`PerlConfig::emit_cargo_ldopts`](crate::PerlConfig::emit_cargo_ldopts),
+    /// which also handles a static one.
     pub fn emit_cargo_ldopts(&self) {
         let ldopts = self.read_ldopts().unwrap();
         println!("# perl ldopts = {:?}, ", ldopts);
