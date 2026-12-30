@@ -147,7 +147,7 @@ jobs:
 
     - name: Cache the static perl
       id: perl-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ${{ env.PERL_PREFIX }}
         key: static-perl-${{ env.PERL_VERSION }}-threaded-${{ matrix.threaded }}-ubuntu-24.04-v1
