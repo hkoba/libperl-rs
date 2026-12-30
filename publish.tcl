@@ -121,8 +121,13 @@ STEP 1 "前提チェック (clean tree / master / patch 残骸 / macrogen pin)" 
     # libperl-sys が pin する libperl-macrogen の版を表示し、crates.io の
     # 最新版より古ければ警告 (ネットワーク不調時は警告のみで続行)
     set pin ""
-    regexp {libperl-macrogen = "([^"]+)"} \
+    # (`libperl-macrogen = "X"` と `libperl-macrogen = { version = "X", ... }`
+    # の両形式に対応)
+    regexp -line {^libperl-macrogen = (?:\{ *version = )?"([^"]+)"} \
         [=RUN cat libperl-sys/Cargo.toml] -> pin
+    if {$pin eq ""} {
+        error "libperl-sys/Cargo.toml から libperl-macrogen の版を読めません"
+    }
     puts "# libperl-sys の libperl-macrogen pin: \"$pin\""
     if {[catch {
         set latest ""
@@ -215,11 +220,31 @@ STEP 6 "パッケージ内容の検査 (build.rs 入力の同梱 / dev ファイ
 }
 
 STEP 7 publish {
-    if {![confirm "crates.io へ libperl-sys / libperl-macros / libperl-rs\
- $::newVersion を publish します。よろしいですか?"]} {
+    # libperl-config は独立に版を持ち、bump 頻度も低い。ローカルの版が
+    # crates.io に未 publish なら、同じ cargo publish に含める (cargo が
+    # 依存順に並べる)。含め忘れると依存側の `libperl-config = "^X"` が
+    # 解決できず packaging で失敗する
+    set pkgs {libperl-sys libperl-macros libperl-rs}
+    set configVersion [readPackageVersion libperl-config/Cargo.toml]
+    set configPublished ""
+    regexp -line {^libperl-config = "([^"]+)"} \
+        [=RUN cargo search libperl-config --limit 1] -> configPublished
+    if {$configPublished eq ""} {
+        error "crates.io 上の libperl-config の版を確認できません"
+    }
+    puts "# libperl-config: local $configVersion / crates.io $configPublished"
+    set what "libperl-sys / libperl-macros / libperl-rs $::newVersion"
+    if {$configVersion ne $configPublished} {
+        set pkgs [linsert $pkgs 0 libperl-config]
+        set what "libperl-config $configVersion と $what"
+    }
+
+    if {![confirm "crates.io へ $what を publish します。よろしいですか?"]} {
         error "中止しました"
     }
-    RUN cargo publish -p libperl-sys -p libperl-macros -p libperl-rs
+    set cmd {cargo publish}
+    foreach p $pkgs { lappend cmd -p $p }
+    RUN {*}$cmd
 }
 
 STEP 8 "事後処理 (tag + push)" {
