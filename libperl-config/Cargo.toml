@@ -1,6 +1,6 @@
 [package]
 name = "libperl-config"
-version = "0.3.3"
+version = "0.3.4"
 authors = ["Kobayasi, Hiroaki <buribullet@gmail.com>"]
 edition = "2024"
 

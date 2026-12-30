@@ -30,5 +30,5 @@ regex = "1"
 syn = { version = "2", features = ["full", "parsing"] }
 quote = "1"
 
-libperl-config = { path = "../libperl-config", version = "^0.3.2" }
+libperl-config = { path = "../libperl-config", version = "^0.3.4" }
 libperl-macrogen = { version = "0.1.17", default-features = false }

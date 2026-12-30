@@ -23,4 +23,4 @@ quote = "1"
 proc-macro2 = "1"
 
 [build-dependencies]
-libperl-config = { path = "../libperl-config", version = "^0.3.2" }
+libperl-config = { path = "../libperl-config", version = "^0.3.4" }
